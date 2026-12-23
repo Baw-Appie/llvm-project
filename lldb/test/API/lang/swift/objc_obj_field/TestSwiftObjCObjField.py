@@ -8,8 +8,8 @@ class TestCase(TestBase):
     NO_DEBUG_INFO_TESTCASE = True
 
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipUnlessDarwin
+    @swiftClangImporterTest
+    @requireSwiftObjCInterop
     def test(self):
         self.build()
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(

@@ -131,6 +131,11 @@ def TypeCompatible : BinaryTrait {
   let KeyFlags = [KEYNOCXX];
 }
 
+def TypeOrder : BinaryTrait {
+  let Spelling = "__builtin_type_order";
+  let KeyFlags = [KEYCXX20];
+}
+
 // MS Extensions
 def IsInterfaceClass : UnaryTrait {
   let Spelling = "__is_interface_class";
@@ -455,6 +460,13 @@ def GeSynthesizesFromSpaceship : BinaryTrait {
 // is not exposed to users.
 def IsDeducible : BinaryTrait {}
 
+// IsTriviallyCopyConstructible is only used internally by clang to explain why
+// std::is_trivially_copy_constructible evaluated to false and is not exposed
+// to users.
+def IsTriviallyCopyConstructible : UnaryTrait {
+  let StdName = "is_trivially_copy_constructible";
+}
+
 // __is_trivially_relocatable is deprecated
 def IsCppTriviallyRelocatable : UnaryTrait {
   let Spelling = "__builtin_is_cpp_trivially_relocatable";
@@ -626,6 +638,11 @@ def IsTypedResourceElementCompatible : UnaryTrait {
   let KeyFlags = [KEYHLSL];
 }
 
+def IsVulkanTypedResourceElementCompatible : UnaryTrait {
+  let Spelling = "__builtin_hlsl_is_vulkan_typed_resource_element_compatible";
+  let KeyFlags = [KEYHLSL];
+}
+
 def IsConstantBufferElementCompatible : UnaryTrait {
   let Spelling = "__builtin_hlsl_is_constant_buffer_element_compatible";
   let KeyFlags = [KEYHLSL];
@@ -646,4 +663,8 @@ def VectorElements : UnaryExprOrTypeTrait {
 def TMOGetTypeDescriptor : UnaryExprOrTypeTrait {
   let Spelling = "__builtin_tmo_get_type_descriptor";
   let KeyFlags = [KEYALL];
+}
+
+def MangledName : UnaryTrait {
+  let Spelling = "__builtin_mangled_name";
 }

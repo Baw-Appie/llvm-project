@@ -1,5 +1,4 @@
-//===-- Language.h ---------------------------------------------------*- C++
-//-*-===//
+//===-- Language.h --------------------------------------------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -12,11 +11,14 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "lldb/Core/FormatEntity.h"
 #include "lldb/Core/Highlighter.h"
+#include "lldb/Core/Mangled.h"
 #include "lldb/Core/PluginInterface.h"
 #include "lldb/DataFormatters/DumpValueObjectOptions.h"
 #include "lldb/DataFormatters/FormatClasses.h"
@@ -169,10 +171,18 @@ public:
   static Language *FindPlugin(lldb::LanguageType language,
                               llvm::StringRef file_path);
 
+  /// Returns the Language that registered \p scheme with
+  /// Mangled::RegisterManglingScheme(), or a nullptr if none did.
+  static Language *FindPluginForManglingScheme(Mangled::ManglingScheme scheme);
+
   static llvm::Expected<lldb::LanguageType>
   GetExceptionLanguageForLanguage(llvm::StringRef lang_name);
   // return false from callback to stop iterating
   static void ForEach(llvm::function_ref<IterationAction(Language *)> callback);
+
+  /// Returns lldb_private::GetVersion(), followed by the GetVersionInfo() of
+  /// each registered language plugin, in language type order.
+  static std::string GetVersionWithLanguageInfo();
 
   virtual lldb::LanguageType GetLanguageType() const = 0;
 
@@ -196,6 +206,27 @@ public:
   virtual std::vector<FormattersMatchCandidate>
   GetPossibleFormattersMatches(ValueObject &valobj,
                                lldb::DynamicValueType use_dynamic);
+
+  /// Returns the languages whose formatters apply to values of \p language,
+  /// in the order in which to consult them. FormatManager consults the
+  /// formatters of every language that a language plugin returns. By default,
+  /// the formatters of this language apply to its own values.
+  virtual std::vector<lldb::LanguageType>
+  GetFormatterLanguages(lldb::LanguageType language) const;
+
+  /// Returns whether the formatters in a category for \p category_language,
+  /// one of the languages of this plugin, apply to values of
+  /// \p valobj_language. By default, they only apply to values of
+  /// \p category_language.
+  virtual bool IsCategoryApplicable(lldb::LanguageType category_language,
+                                    lldb::LanguageType valobj_language) const {
+    return category_language == valobj_language;
+  }
+
+  /// Returns the options that this language adds to the commands that
+  /// evaluate expressions, or nullptr.
+  virtual std::unique_ptr<OptionGroupLanguageExpression>
+  CreateExpressionOptions();
 
   virtual std::unique_ptr<TypeScavenger> GetTypeScavenger();
 
@@ -223,15 +254,15 @@ public:
   public:
     MethodName() {}
 
-    MethodName(ConstString full)
-        : m_full(full), m_basename(), m_context(), m_arguments(),
+    MethodName(std::string full)
+        : m_full(std::move(full)), m_basename(), m_context(), m_arguments(),
           m_qualifiers(), m_return_type(), m_scope_qualified(), m_parsed(false),
           m_parse_error(false) {}
 
     virtual ~MethodName() {};
 
     void Clear() {
-      m_full.Clear();
+      m_full = {};
       m_basename = llvm::StringRef();
       m_context = llvm::StringRef();
       m_arguments = llvm::StringRef();
@@ -247,10 +278,10 @@ public:
         Parse();
       if (m_parse_error)
         return false;
-      return (bool)m_full;
+      return !m_full.empty();
     }
 
-    ConstString GetFullName() const { return m_full; }
+    const std::string &GetFullName() const { return m_full; }
 
     llvm::StringRef GetBasename() {
       if (!m_parsed)
@@ -294,7 +325,7 @@ public:
       m_parse_error = true;
     }
 
-    ConstString m_full; // Full name:
+    std::string m_full; // Full name:
                         // "size_t lldb::SBTarget::GetBreakpointAtIndex(unsigned
                         // int) const"
     llvm::StringRef m_basename;    // Basename:     "GetBreakpointAtIndex"
@@ -308,12 +339,12 @@ public:
   };
 
   virtual std::unique_ptr<Language::MethodName>
-  GetMethodName(ConstString name) const {
-    return std::make_unique<Language::MethodName>(name);
-  };
+  GetMethodName(llvm::StringRef name) const {
+    return std::make_unique<Language::MethodName>(name.str());
+  }
 
-  virtual std::pair<lldb::FunctionNameType, std::optional<ConstString>>
-  GetFunctionNameInfo(ConstString name) const {
+  virtual std::pair<lldb::FunctionNameType, std::optional<std::string>>
+  GetFunctionNameInfo(llvm::StringRef name) const {
     return std::pair{lldb::eFunctionNameTypeNone, std::nullopt};
   };
 
@@ -324,6 +355,56 @@ public:
   /// that the name actually belongs to this language.
   virtual bool SymbolNameFitsToLanguage(const Mangled &name) const {
     return false;
+  }
+
+  /// How to demangle a name in DemangleSymbol().
+  struct DemangleOptions {
+    /// Whether to compute the \c DemangledNameInfo too.
+    bool want_info = false;
+    // BEGIN SWIFT
+    /// The context to demangle the name in, if any.
+    const SymbolContext *sc = nullptr;
+    // END SWIFT
+  };
+
+  /// A demangled name and, if requested, where its parts begin and end.
+  struct DemangledName {
+    /// Empty if the name couldn't be demangled.
+    std::string name;
+    /// Only computed if DemangleOptions::want_info is true.
+    std::optional<DemangledNameInfo> info;
+    // BEGIN SWIFT
+    /// Whether Mangled may cache the name as the demangled counterpart of the
+    /// mangled name.
+    bool cache = true;
+    // END SWIFT
+  };
+
+  /// Demangle \p mangled, a name mangled with \p scheme, a scheme that this
+  /// language registered with Mangled::RegisterManglingScheme().
+  virtual DemangledName DemangleSymbol(llvm::StringRef mangled,
+                                       Mangled::ManglingScheme scheme,
+                                       const DemangleOptions &options) const {
+    return {};
+  }
+
+  /// Parses mangled function names.
+  class MangledNameParser {
+  public:
+    virtual ~MangledNameParser() = default;
+
+    /// Parse a function name. Returns std::nullopt if \p mangled isn't a
+    /// function name that this parser understands.
+    virtual std::optional<Mangled::FunctionNameParts>
+    Parse(const Mangled &mangled) = 0;
+  };
+
+  /// Returns a parser for the names mangled with \p scheme, a scheme that this
+  /// language registered, or a nullptr if the symbol table should index them
+  /// by their demangled names.
+  virtual std::unique_ptr<MangledNameParser>
+  CreateMangledNameParser(Mangled::ManglingScheme scheme) const {
+    return nullptr;
   }
 
   /// An individual data formatter may apply to several types and cross language
@@ -351,7 +432,7 @@ public:
   // user is specifying a truncated path, not a truncated set of characters.
   // This function does a language-aware comparison for those purposes.
   virtual bool DemangledNameContainsPath(llvm::StringRef path,
-                                         ConstString demangled) const;
+                                         llvm::StringRef demangled) const;
 
   // if a language has a custom format for printing variable declarations that
   // it wants LLDB to honor it should return an appropriate closure here
@@ -385,16 +466,20 @@ public:
     return false;
   }
 
-  virtual ConstString
+  virtual std::string
   GetDemangledFunctionNameWithoutArguments(Mangled mangled) const {
     if (ConstString demangled = mangled.GetDemangledName())
-      return demangled;
+      return demangled.GetString();
 
-    return mangled.GetMangledName();
+    return mangled.GetMangledName().GetString();
   }
 
-  virtual ConstString GetDisplayDemangledName(const Mangled &mangled) const {
-    return mangled.GetDemangledName();
+  virtual std::string GetDisplayDemangledName(const Mangled &mangled,
+                                              // BEGIN SWIFT
+                                              const SymbolContext *sc
+                                              // END SWIFT
+  ) const {
+    return mangled.GetDemangledName().GetString();
   }
 
   virtual void GetExceptionResolverDescription(bool catch_on, bool throw_on,
@@ -445,7 +530,11 @@ public:
   /// Equivalent to \c LanguageIsC||LanguageIsObjC||LanguageIsCPlusPlus.
   static bool LanguageIsCFamily(lldb::LanguageType language);
 
+  static bool LanguageIsFortran(lldb::LanguageType language);
+
   static bool LanguageIsPascal(lldb::LanguageType language);
+
+  static bool LanguageIsRust(lldb::LanguageType language);
 
   // return the primary language, so if LanguageIsC(l), return eLanguageTypeC,
   // etc.
@@ -461,15 +550,16 @@ public:
 
   // Given a mangled function name, calculates some alternative manglings since
   // the compiler mangling may not line up with the symbol we are expecting.
-  virtual std::vector<ConstString>
-  GenerateAlternateFunctionManglings(const ConstString mangled) const {
-    return std::vector<ConstString>();
+  virtual std::vector<std::string>
+  GenerateAlternateFunctionManglings(llvm::StringRef mangled) const {
+    return {};
   }
 
-  virtual ConstString
+  /// Returns the best alternate mangled name, or an empty string if none.
+  virtual std::string
   FindBestAlternateFunctionMangledName(const Mangled mangled,
                                        const SymbolContext &sym_ctx) const {
-    return ConstString();
+    return {};
   }
 
   virtual llvm::StringRef GetInstanceName() { return {}; }
@@ -488,6 +578,15 @@ public:
   virtual std::optional<bool>
   AreEqualForFrameComparison(const SymbolContext &sc1,
                              const SymbolContext &sc2) const {
+    return {};
+  }
+
+  /// Returns an explanation of why there is no variable named \p name in
+  /// \p sc, for example because \p sc is a closure that didn't capture a
+  /// variable of that name from its parent function, or an empty string.
+  virtual std::string
+  GetMissingVariableDiagnostic(llvm::StringRef name,
+                               const SymbolContext &sc) const {
     return {};
   }
 
@@ -511,26 +610,9 @@ public:
 
   virtual FormatEntity::Entry GetFunctionNameFormat() const { return {}; }
 
-  // BEGIN SWIFT
-  // Implement LanguageCPlusPlus::GetParentNameIfClosure and upstream this.
-  // rdar://152321823
-
-  /// If `mangled_name` refers to a function that is a "closure-like" function,
-  /// returns the name of the parent function where the input closure was
-  /// defined. Returns an empty string if there is no such parent, or if the
-  /// query does not make sense for this language.
-  virtual std::string GetParentNameIfClosure(Function &function) const {
-    return "";
-  }
-
-  /// If `sc` corresponds to a "closure-like" function (as defined in
-  /// `GetParentNameIfClosure`), returns the parent Function*
-  /// where a variable named `variable_name` exists.
-  /// Returns nullptr if `sc` is not a closure, or if the query does
-  /// not make sense for this language.
-  Function *FindParentOfClosureWithVariable(llvm::StringRef variable_name,
-                                            const SymbolContext &sc) const;
-  // END SWIFT
+  /// Returns text to append to LLDB's version string, such as the
+  /// revisions of compilers embedded in this plugin.
+  virtual std::string GetVersionInfo() const { return {}; }
 
 protected:
   // Classes that inherit from Language can see and modify these

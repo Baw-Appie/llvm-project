@@ -87,8 +87,7 @@ struct DepCollectorPPCallbacks : public PPCallbacks {
         /*IsModuleFile=*/false,
         /*IsDirectModuleImport=*/false,
         /*IsMissing=*/true);
-    // Return true to silence the file not found diagnostic.
-    return true;
+    return false;
   }
 
   void InclusionDirective(SourceLocation HashLoc, const Token &IncludeTok,
@@ -107,8 +106,8 @@ struct DepCollectorPPCallbacks : public PPCallbacks {
     // Files that actually exist are handled by FileChanged.
   }
 
-  void HasEmbed(SourceLocation, StringRef, bool,
-                OptionalFileEntryRef File) override {
+  void HasEmbed(SourceLocation, StringRef, bool, OptionalFileEntryRef File,
+                const LexEmbedParametersResult &) override {
     if (!File)
       return;
     StringRef Filename =

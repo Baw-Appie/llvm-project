@@ -13,7 +13,7 @@ def _tail(output):
 
 class TestCase(TestBase):
 
-    @skipEmbeddedSwift  # rdar://183960945 (Fix async tests running in embedded mode)
+    @skipEmbeddedSwiftOnLinux
     @skipUnlessPlatform(["macosx", "linux"])
     @swiftTest
     def test_compare_printed_task_variable_to_task_info(self):
@@ -29,7 +29,7 @@ class TestCase(TestBase):
         self.assertEqual(_tail(task_info_output), _tail(frame_variable_output))
 
     @skipEmbeddedSwiftOnLinux
-    @skipUnlessPlatform(["macosx", "linux"])
+    @skipUnlessPlatform(["macosx", "linux", "windows"])
     @swiftTest
     def test_compare_printed_task_variable_to_task_info_with_address(self):
         """Compare the output of a printed Task to the output of `task info <address>`."""
@@ -47,3 +47,17 @@ class TestCase(TestBase):
         self.runCmd(f"language swift task info {task_addr}")
         task_info_output = self.res.GetOutput()
         self.assertEqual(_tail(task_info_output), _tail(frame_variable_output))
+
+    @skipEmbeddedSwiftOnLinux
+    @skipUnlessPlatform(["macosx", "linux"])
+    @swiftTest
+    def test_task_info_without_current_task(self):
+        """Test `task info` on a thread that is not running a task."""
+        self.build()
+        # The C entry point runs before the main task is created.
+        lldbutil.run_to_name_breakpoint(self, "main")
+        self.expect(
+            "language swift task info",
+            error=True,
+            substrs=["no task is running on the current thread"],
+        )

@@ -1,13 +1,21 @@
 include(CheckIncludeFiles)
 
 set(LLVM_LINK_COMPONENTS
+  Option
   support
 )
+
+set(LLVM_TARGET_DEFINITIONS Opts.td)
+llvm_tablegen(Opts.inc -gen-opt-parser-defs)
+add_public_tablegen_target(CIndexTestOptsTableGen)
 
 add_clang_executable(c-index-test
   c-index-test.c
   core_main.cpp
   JSONAggregation.cpp
+
+  DEPENDS
+  CIndexTestOptsTableGen
   )
 
 set(INDEXSTORE_LIB)
@@ -25,6 +33,15 @@ if(NOT MSVC)
       APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-c11-extensions"
       )
   endif()
+endif()
+
+if (ZOS)
+  # _XOPEN_SOURCE_EXTENDED=1 needs to be defined to
+  # call basename
+  set_property(
+    SOURCE c-index-test.c
+    PROPERTY COMPILE_DEFINITIONS "_XOPEN_SOURCE_EXTENDED=1"
+  )
 endif()
 
 if (LLVM_BUILD_STATIC)

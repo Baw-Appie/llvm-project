@@ -134,6 +134,7 @@ static std::string ReadPCHRecord(StringRef type) {
       .Case("StringRef", "Record.readString()")
       .Case("ParamIdx", "ParamIdx::deserialize(Record.readInt())")
       .Case("OMPTraitInfo *", "Record.readOMPTraitInfo()")
+      .Case("SourceLocation", "Record.readSourceLocation()")
       .Default("Record.readInt()");
 }
 
@@ -157,6 +158,7 @@ static std::string WritePCHRecord(StringRef type, StringRef name) {
              .Case("StringRef", "AddString(" + name.str() + ");\n")
              .Case("ParamIdx", "push_back(" + name.str() + ".serialize());\n")
              .Case("OMPTraitInfo *", "writeOMPTraitInfo(" + name.str() + ");\n")
+             .Case("SourceLocation", "AddSourceLocation(" + name.str() + ");\n")
              .Default("push_back(" + name.str() + ");\n");
 }
 
@@ -969,6 +971,100 @@ namespace {
     }
   };
 
+  class VariadicOMPAdjustArgsDescriptorArgument : public VariadicArgument {
+  public:
+    VariadicOMPAdjustArgsDescriptorArgument(const Record &Arg, StringRef Attr)
+        : VariadicArgument(Arg, Attr, "OMPAdjustArgsDescriptor *") {}
+
+    void writeDump(raw_ostream &OS) const override {
+      OS << "    for (" << getAttrName() << "Attr::" << getLowerName()
+         << "_iterator I = SA->" << getLowerName() << "_begin(), E = SA->"
+         << getLowerName() << "_end(); I != E; ++I)\n";
+      OS << "      OS << \" \" << getOpenMPSimpleClauseTypeName("
+            "llvm::omp::OMPC_adjust_args, (*I)->AdjustOp);\n";
+    }
+
+    void writePCHReadDecls(raw_ostream &OS) const override {
+      OS << "    unsigned " << getLowerName() << "Size = Record.readInt();\n";
+      OS << "    SmallVector<OMPAdjustArgsDescriptor *, 4> " << getLowerName()
+         << ";\n";
+      OS << "    " << getLowerName() << ".reserve(" << getLowerName()
+         << "Size);\n";
+      OS << "    for (unsigned I = 0, E = " << getLowerName()
+         << "Size; I != E; ++I) {\n";
+      OS << "      OpenMPAdjustArgsOpKind AdjustOp = "
+            "static_cast<OpenMPAdjustArgsOpKind>(Record.readInt());\n";
+      OS << "      OpenMPNeedDevicePtrModifier NeedDevicePtrModifier = "
+            "static_cast<OpenMPNeedDevicePtrModifier>(Record.readInt());\n";
+      OS << "      unsigned NumItems = Record.readInt();\n";
+      OS << "      SmallVector<OMPAdjustArgsItem, 4> Items;\n";
+      OS << "      Items.reserve(NumItems);\n";
+      OS << "      for (unsigned J = 0; J != NumItems; ++J) {\n";
+      OS << "        OMPAdjustArgsItem Item;\n";
+      OS << "        Item.Kind = static_cast<OMPAdjustArgsItem::ItemKind>("
+            "Record.readInt());\n";
+      OS << "        if (Record.readBool()) Item.E = Record.readExpr();\n";
+      for (StringRef Bound : {"Lower", "Upper"}) {
+        OS << "        Item." << Bound
+           << ".Kind = static_cast<OMPAdjustArgsItem::Bound::BoundKind>("
+              "Record.readInt());\n";
+        OS << "        if (Record.readBool()) Item." << Bound
+           << ".E = Record.readExpr();\n";
+        OS << "        Item." << Bound
+           << ".IsSubtraction = Record.readBool();\n";
+      }
+      OS << "        Items.push_back(Item);\n";
+      OS << "      }\n";
+      OS << "      " << getLowerName()
+         << ".push_back(OMPAdjustArgsDescriptor::Create("
+            "Context, AdjustOp, NeedDevicePtrModifier, Items));\n";
+      OS << "    }\n";
+    }
+
+    void writePCHWrite(raw_ostream &OS) const override {
+      OS << "    Record.push_back(SA->" << getLowerName() << "_size());\n";
+      OS << "    for (const OMPAdjustArgsDescriptor *Desc : SA->"
+         << getLowerName() << "()) {\n";
+      OS << "      Record.push_back(Desc->AdjustOp);\n";
+      OS << "      Record.push_back(Desc->NeedDevicePtrModifier);\n";
+      OS << "      Record.push_back(Desc->items().size());\n";
+      OS << "      for (const OMPAdjustArgsItem &Item : Desc->items()) {\n";
+      OS << "        Record.push_back(Item.Kind);\n";
+      OS << "        Record.writeBool(Item.E != nullptr);\n";
+      OS << "        if (Item.E) Record.AddStmt(Item.E);\n";
+      for (StringRef Bound : {"Lower", "Upper"}) {
+        OS << "        Record.push_back(Item." << Bound << ".Kind);\n";
+        OS << "        Record.writeBool(Item." << Bound << ".E != nullptr);\n";
+        OS << "        if (Item." << Bound << ".E) Record.AddStmt(Item."
+           << Bound << ".E);\n";
+        OS << "        Record.writeBool(Item." << Bound << ".IsSubtraction);\n";
+      }
+      OS << "      }\n";
+      OS << "    }\n";
+    }
+
+    void writeASTVisitorTraversal(raw_ostream &OS) const override {
+      OS << "  for (OMPAdjustArgsDescriptor *Desc : A->" << getLowerName()
+         << "())\n";
+      OS << "    for (const OMPAdjustArgsItem &Item : Desc->items()) {\n";
+      for (StringRef E : {"Item.E", "Item.Lower.E", "Item.Upper.E"}) {
+        OS << "      if (" << E << " && !getDerived().TraverseStmt(" << E
+           << "))\n";
+        OS << "        return false;\n";
+      }
+      OS << "    }\n";
+    }
+
+    void writeDumpChildren(raw_ostream &OS) const override {
+      OS << "    for (const OMPAdjustArgsDescriptor *Desc : SA->"
+         << getLowerName() << "())\n";
+      OS << "      for (const OMPAdjustArgsItem &Item : Desc->items()) {\n";
+      for (StringRef E : {"Item.E", "Item.Lower.E", "Item.Upper.E"})
+        OS << "        if (" << E << ") Visit(" << E << ");\n";
+      OS << "      }\n";
+    }
+  };
+
   class VariadicParamIdxArgument : public VariadicArgument {
   public:
     VariadicParamIdxArgument(const Record &Arg, StringRef Attr)
@@ -1349,6 +1445,23 @@ namespace {
     }
   };
 
+  class SourceLocArgument : public SimpleArgument {
+  public:
+    SourceLocArgument(const Record &Arg, StringRef Attr)
+        : SimpleArgument(Arg, Attr, "SourceLocation") {}
+
+    std::string getIsOmitted() const override {
+      return "get" + getUpperName().str() + "().isInvalid()";
+    }
+
+    // Source locations are not part of an attribute's spelling.
+    void writeValue(raw_ostream &OS) const override {
+      PrintFatalError("SourceLocArgument must be a fake argument");
+    }
+
+    void writeDump(raw_ostream &OS) const override {}
+  };
+
   class ExprArgument : public SimpleArgument {
   public:
     ExprArgument(const Record &Arg, StringRef Attr)
@@ -1634,6 +1747,8 @@ createArgument(const Record &Arg, StringRef Attr,
         Arg, Attr, "int", Arg.getValueAsInt("Default"));
   else if (ArgName == "IntArgument")
     Ptr = std::make_unique<SimpleArgument>(Arg, Attr, "int");
+  else if (ArgName == "SourceLocArgument")
+    Ptr = std::make_unique<SourceLocArgument>(Arg, Attr);
   else if (ArgName == "StringArgument")
     Ptr = std::make_unique<StringArgument>(Arg, Attr);
   else if (ArgName == "TypeArgument")
@@ -1666,6 +1781,8 @@ createArgument(const Record &Arg, StringRef Attr,
     Ptr = std::make_unique<SimpleArgument>(Arg, Attr, "OMPTraitInfo *");
   else if (ArgName == "VariadicOMPInteropInfoArgument")
     Ptr = std::make_unique<VariadicOMPInteropInfoArgument>(Arg, Attr);
+  else if (ArgName == "VariadicOMPAdjustArgsDescriptorArgument")
+    Ptr = std::make_unique<VariadicOMPAdjustArgsDescriptorArgument>(Arg, Attr);
 
   if (!Ptr) {
     // Search in reverse order so that the most-derived type is handled first.
@@ -5313,6 +5430,9 @@ void EmitClangAttrTextNodeDump(const RecordKeeper &Records, raw_ostream &OS) {
     if (!R.getValueAsBit("ASTNode"))
       continue;
 
+    if (R.getValueAsBit("HasCustomTextNodeDump"))
+      continue;
+
     // If the attribute has a semantically-meaningful name (which is determined
     // by whether there is a Spelling enumeration for it), then write out the
     // spelling used for the attribute.
@@ -5405,8 +5525,8 @@ void EmitClangAttrDocTable(const RecordKeeper &Records, raw_ostream &OS) {
     // (Currently there's only one such attr, revisit if this becomes common).
     StringRef Text =
         Docs.front()->getValueAsOptionalString("Content").value_or("");
-    OS << "\nstatic const char AttrDoc_" << A->getName() << "[] = "
-       << "R\"reST(" << Text.trim() << ")reST\";\n";
+    OS << "\nATTR_DOC_STR(" << A->getName() << ", "
+       << "R\"reST(" << Text.trim() << ")reST\")\n";
   }
 }
 

@@ -209,7 +209,7 @@ protected:
             mlir::Type stmtResultType) override;
 };
 
-class HlfirPackLowering : public HlfirTransformationalIntrinsic {
+class HlfirTransferLowering : public HlfirTransformationalIntrinsic {
 public:
   using HlfirTransformationalIntrinsic::HlfirTransformationalIntrinsic;
 
@@ -577,15 +577,43 @@ mlir::Value HlfirReshapeLowering::lowerImpl(
                                     operands[2], operands[3]);
 }
 
-mlir::Value HlfirPackLowering::lowerImpl(
+mlir::Value HlfirTransferLowering::lowerImpl(
     const Fortran::lower::PreparedActualArguments &loweredActuals,
     const fir::IntrinsicArgumentLoweringRules *argLowering,
     mlir::Type stmtResultType) {
   auto operands = getOperandVector(loweredActuals, argLowering);
   assert(operands.size() >= 2);
-  mlir::Type resultType = computeResultType(operands[0], stmtResultType);
-  mlir::Value vector = operands.size() >= 3 ? operands[2] : mlir::Value{};
-  return createOp<hlfir::PackOp>(resultType, operands[0], operands[1], vector);
+  mlir::Value source = operands[0];
+  mlir::Value mold = operands[1];
+  mlir::Value size = operands.size() > 2 ? operands[2] : mlir::Value{};
+  if (size)
+    size = hlfir::loadTrivialScalar(loc, builder, hlfir::Entity{size});
+
+  mlir::Type elementType = hlfir::getFortranElementType(stmtResultType);
+  if (auto resCharType = mlir::dyn_cast<fir::CharacterType>(elementType))
+    if (!resCharType.hasConstantLen()) {
+      // The FunctionRef expression might have imprecise character
+      // type at this point, and we can improve it by propagating
+      // the constant length from MOLD.
+      auto moldCharType = mlir::dyn_cast<fir::CharacterType>(
+          hlfir::getFortranElementType(mold.getType()));
+      if (moldCharType && moldCharType.hasConstantLen())
+        elementType = moldCharType;
+    }
+  bool isPolymorphic = fir::isPolymorphicType(stmtResultType);
+  mlir::Type resultType;
+  if (auto array = mlir::dyn_cast<fir::SequenceType>(
+          hlfir::getFortranElementOrSequenceType(stmtResultType)))
+    resultType = hlfir::ExprType::get(builder.getContext(),
+                                      hlfir::ExprType::Shape{array.getShape()},
+                                      elementType, isPolymorphic);
+  else if (fir::isa_trivial(elementType))
+    resultType = elementType;
+  else
+    resultType =
+        hlfir::ExprType::get(builder.getContext(), hlfir::ExprType::Shape{},
+                             elementType, isPolymorphic);
+  return createOp<hlfir::TransferOp>(resultType, source, mold, size);
 }
 
 mlir::Value HlfirIndexLowering::lowerImpl(
@@ -671,12 +699,12 @@ std::optional<hlfir::EntityWithAttributes> Fortran::lower::lowerHlfirIntrinsic(
   if (name == "reshape")
     return HlfirReshapeLowering{builder, loc}.lower(loweredActuals, argLowering,
                                                     stmtResultType);
-  if (name == "pack")
-    return HlfirPackLowering{builder, loc}.lower(loweredActuals, argLowering,
-                                                 stmtResultType);
   if (name == "index")
     return HlfirIndexLowering{builder, loc}.lower(loweredActuals, argLowering,
                                                   stmtResultType);
+  if (name == "transfer")
+    return HlfirTransferLowering{builder, loc}.lower(
+        loweredActuals, argLowering, stmtResultType);
   if (name == "len")
     return HlfirLenLowering{builder, loc}.lower(loweredActuals, argLowering,
                                                 stmtResultType);

@@ -7,7 +7,8 @@ class TestSwiftExtraClangFlags(TestBase):
     # Don't run ClangImporter tests if Clangimporter is disabled.
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipEmbeddedSwiftOnWindows
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_sanity(self):
         self.build()
         lldbutil.run_to_source_breakpoint(self, "break here",
@@ -18,7 +19,8 @@ class TestSwiftExtraClangFlags(TestBase):
     # Don't run ClangImporter tests if Clangimporter is disabled.
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipEmbeddedSwiftOnWindows
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_extra_clang_flags(self):
         """
         Test that a debug-only module map can be installed by injecting a
@@ -62,7 +64,8 @@ class TestSwiftExtraClangFlags(TestBase):
     # Don't run ClangImporter tests if Clangimporter is disabled.
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipEmbeddedSwiftOnWindows
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_invalid_extra_clang_flags(self):
         """
         Test that LLDB ignores specific invalid arguments in

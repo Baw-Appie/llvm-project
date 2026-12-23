@@ -17,7 +17,7 @@
 ; CHECK: declare void @use_addr_val(i64, ptr)
 
 ; Function Attrs: presplitcoroutine
-; CHECK: define { ptr, ptr } @f(ptr %buffer) #0 {
+; CHECK: define { ptr, ptr } @f(ptr %buffer) #0 !guid !{{[0-9]+}} {
 ; CHECK: entry:
 ; CHECK:   %tmp = alloca { i64, i64 }, align 8
 ; CHECK:   %proj.1 = getelementptr inbounds { i64, i64 }, ptr %tmp, i64 0, i32 0
@@ -43,17 +43,18 @@
 ; CHECK:   unreachable
 ; CHECK: }
 
-; Function Attrs: nounwind
+; Function Attrs: nounwind memory(argmem: readwrite)
 ; CHECK: declare ptr @llvm.coro.begin(token, ptr writeonly) #1
 
 ; Function Attrs: nounwind
-; CHECK: declare i1 @llvm.coro.suspend.retcon.i1(...) #1
+; CHECK: declare i1 @llvm.coro.suspend.retcon.i1(...) #2
 
 ; Function Attrs: nounwind
-; CHECK: declare token @llvm.coro.id.retcon.once(i32, i32, ptr, ptr, ptr, ptr, ...) #1
+; CHECK: declare token @llvm.coro.id.retcon.once(i32, i32, ptr, ptr, ptr, ptr, ...) #2
 
 ; Function Attrs: nounwind
-; CHECK: declare void @llvm.coro.end(ptr, i1, token) #1
+; CHECK: declare void @llvm.coro.end(ptr, i1 immarg, token) #2
 
 ; CHECK: attributes #0 = { presplitcoroutine }
-; CHECK: attributes #1 = { nounwind }
+; CHECK: attributes #1 = { nounwind memory(argmem: readwrite) }
+; CHECK: attributes #2 = { nounwind }

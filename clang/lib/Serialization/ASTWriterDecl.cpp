@@ -395,8 +395,12 @@ static bool shouldFunctionGenerateHereOnly(const FunctionDecl *FD) {
        Ctx.getLangOpts().BuildingPCHWithObjectFile))
     // Under -fmodules-codegen, codegen is performed for all non-internal,
     // non-always_inline functions, unless they are available elsewhere.
-    if (!FD->hasAttr<AlwaysInlineAttr>() && Linkage != GVA_Internal &&
-        Linkage != GVA_AvailableExternally)
+    // Functions excluded from explicit instantiation are emitted by every user
+    // instead, as they are usually hidden and the module's object file may be
+    // linked into a different shared library.
+    if (!FD->hasAttr<AlwaysInlineAttr>() &&
+        !FD->hasAttr<ExcludeFromExplicitInstantiationAttr>() &&
+        Linkage != GVA_Internal && Linkage != GVA_AvailableExternally)
       return true;
 
   Module *M = FD->getOwningModule();
@@ -639,7 +643,7 @@ void ASTDeclWriter::VisitTypeAliasDecl(TypeAliasDecl *D) {
 }
 
 void ASTDeclWriter::VisitTagDecl(TagDecl *D) {
-  static_assert(DeclContext::NumTagDeclBits == 23,
+  static_assert(DeclContext::NumTagDeclBits == 22,
                 "You need to update the serializer after you change the "
                 "TagDeclBits");
 
@@ -669,7 +673,7 @@ void ASTDeclWriter::VisitTagDecl(TagDecl *D) {
 }
 
 void ASTDeclWriter::VisitEnumDecl(EnumDecl *D) {
-  static_assert(DeclContext::NumEnumDeclBits == 43,
+  static_assert(DeclContext::NumEnumDeclBits == 42,
                 "You need to update the serializer after you change the "
                 "EnumDeclBits");
 
@@ -712,7 +716,7 @@ void ASTDeclWriter::VisitEnumDecl(EnumDecl *D) {
 }
 
 void ASTDeclWriter::VisitRecordDecl(RecordDecl *D) {
-  static_assert(DeclContext::NumRecordDeclBits == 64,
+  static_assert(DeclContext::NumRecordDeclBits == 63,
                 "You need to update the serializer after you change the "
                 "RecordDeclBits");
 
@@ -784,7 +788,7 @@ void ASTDeclWriter::VisitDeclaratorDecl(DeclaratorDecl *D) {
 }
 
 void ASTDeclWriter::VisitFunctionDecl(FunctionDecl *D) {
-  static_assert(DeclContext::NumFunctionDeclBits == 45,
+  static_assert(DeclContext::NumFunctionDeclBits == 42,
                 "You need to update the serializer after you change the "
                 "FunctionDeclBits");
 
@@ -895,6 +899,7 @@ void ASTDeclWriter::VisitFunctionDecl(FunctionDecl *D) {
   FunctionDeclBits.addBit(D->usesSEHTry());
   FunctionDeclBits.addBit(D->isDestroyingOperatorDelete());
   FunctionDeclBits.addBit(D->isTypeAwareOperatorNewOrDelete());
+  FunctionDeclBits.addBit(D->BodyContainsImmediateEscalatingExpressions());
   Record.push_back(FunctionDeclBits);
 
   Record.AddSourceLocation(D->getEndLoc());
@@ -957,7 +962,7 @@ static void addExplicitSpecifier(ExplicitSpecifier ES,
 
 void ASTDeclWriter::VisitCXXDeductionGuideDecl(CXXDeductionGuideDecl *D) {
   addExplicitSpecifier(D->getExplicitSpecifier(), Record);
-  Record.AddDeclRef(D->Ctor);
+  Record.AddDeclRef(D->getCorrespondingConstructor());
   VisitFunctionDecl(D);
   Record.push_back(static_cast<unsigned char>(D->getDeductionCandidateKind()));
   Record.AddDeclRef(D->getSourceDeductionGuide());
@@ -967,7 +972,7 @@ void ASTDeclWriter::VisitCXXDeductionGuideDecl(CXXDeductionGuideDecl *D) {
 }
 
 void ASTDeclWriter::VisitObjCMethodDecl(ObjCMethodDecl *D) {
-  static_assert(DeclContext::NumObjCMethodDeclBits == 37,
+  static_assert(DeclContext::NumObjCMethodDeclBits == 36,
                 "You need to update the serializer after you change the "
                 "ObjCMethodDeclBits");
 
@@ -1452,6 +1457,7 @@ void ASTDeclWriter::VisitFileScopeAsmDecl(FileScopeAsmDecl *D) {
 
 void ASTDeclWriter::VisitTopLevelStmtDecl(TopLevelStmtDecl *D) {
   VisitDecl(D);
+  Record.push_back(D->getOrdinal());
   Record.AddStmt(D->getStmt());
   Code = serialization::DECL_TOP_LEVEL_STMT_DECL;
 }
@@ -1484,7 +1490,7 @@ void ASTDeclWriter::VisitBlockDecl(BlockDecl *D) {
   Record.push_back(D->isConversionFromLambda());
   Record.push_back(D->doesNotEscape());
   Record.push_back(D->canAvoidCopyToHeap());
-  Record.push_back(D->capturesCXXThis());
+  Record.AddTypeRef(D->getCXXThisType());
   Record.push_back(D->getNumCaptures());
   for (const auto &capture : D->captures()) {
     Record.AddDeclRef(capture.getVariable());
@@ -1523,7 +1529,7 @@ void ASTDeclWriter::VisitCapturedDecl(CapturedDecl *CD) {
 }
 
 void ASTDeclWriter::VisitLinkageSpecDecl(LinkageSpecDecl *D) {
-  static_assert(DeclContext::NumLinkageSpecDeclBits == 17,
+  static_assert(DeclContext::NumLinkageSpecDeclBits == 16,
                 "You need to update the serializer after you change the"
                 "LinkageSpecDeclBits");
 
@@ -1781,7 +1787,7 @@ void ASTDeclWriter::VisitCXXMethodDecl(CXXMethodDecl *D) {
 }
 
 void ASTDeclWriter::VisitCXXConstructorDecl(CXXConstructorDecl *D) {
-  static_assert(DeclContext::NumCXXConstructorDeclBits == 64,
+  static_assert(DeclContext::NumCXXConstructorDeclBits == 45,
                 "You need to update the serializer after you change the "
                 "CXXConstructorDeclBits");
 
@@ -1966,7 +1972,7 @@ void ASTDeclWriter::VisitClassTemplateSpecializationDecl(
   llvm::PointerUnion<ClassTemplateDecl *,
                      ClassTemplatePartialSpecializationDecl *> InstFrom
     = D->getSpecializedTemplateOrPartial();
-  if (Decl *InstFromD = InstFrom.dyn_cast<ClassTemplateDecl *>()) {
+  if (Decl *InstFromD = dyn_cast<ClassTemplateDecl *>(InstFrom)) {
     Record.AddDeclRef(InstFromD);
   } else {
     Record.AddDeclRef(cast<ClassTemplatePartialSpecializationDecl *>(InstFrom));
@@ -2049,7 +2055,7 @@ void ASTDeclWriter::VisitVarTemplateSpecializationDecl(
 
   llvm::PointerUnion<VarTemplateDecl *, VarTemplatePartialSpecializationDecl *>
   InstFrom = D->getSpecializedTemplateOrPartial();
-  if (Decl *InstFromD = InstFrom.dyn_cast<VarTemplateDecl *>()) {
+  if (Decl *InstFromD = dyn_cast<VarTemplateDecl *>(InstFrom)) {
     Record.AddDeclRef(InstFromD);
   } else {
     Record.AddDeclRef(cast<VarTemplatePartialSpecializationDecl *>(InstFrom));
@@ -2266,7 +2272,7 @@ void ASTDeclWriter::VisitCXXExpansionStmtDecl(CXXExpansionStmtDecl *D) {
 
 /// Emit the DeclContext part of a declaration context decl.
 void ASTDeclWriter::VisitDeclContext(DeclContext *DC) {
-  static_assert(DeclContext::NumDeclContextBits == 13,
+  static_assert(DeclContext::NumDeclContextBits == 12,
                 "You need to update the serializer after you change the "
                 "DeclContextBits");
   LookupBlockOffsets Offsets;
@@ -2392,7 +2398,7 @@ void ASTDeclWriter::VisitOMPRequiresDecl(OMPRequiresDecl *D) {
 }
 
 void ASTDeclWriter::VisitOMPDeclareReductionDecl(OMPDeclareReductionDecl *D) {
-  static_assert(DeclContext::NumOMPDeclareReductionDeclBits == 15,
+  static_assert(DeclContext::NumOMPDeclareReductionDeclBits == 14,
                 "You need to update the serializer after you change the "
                 "NumOMPDeclareReductionDeclBits");
 
@@ -2520,13 +2526,15 @@ getFunctionDeclAbbrev(serialization::DeclCode Code) {
   Abv->Add(BitCodeAbbrevOp(BitCodeAbbrevOp::Fixed, 11)); // IDNS
   Abv->Add(BitCodeAbbrevOp(
       BitCodeAbbrevOp::Fixed,
-      28)); // Packed Function Bits: StorageClass, Inline, InlineSpecified,
-            // VirtualAsWritten, Pure, HasInheritedProto, HasWrittenProto,
-            // Deleted, Trivial, TrivialForCall, Defaulted, ExplicitlyDefaulted,
-            // IsIneligibleOrNotSelected, ImplicitReturnZero, Constexpr,
-            // UsesSEHTry, SkippedBody, MultiVersion, LateParsed,
-            // FriendConstraintRefersToEnclosingTemplate, Linkage,
-            // ShouldSkipCheckingODR
+      30)); // Packed Function Bits: Linkage, StorageClass, InlineSpecified,
+            // Inline, SkippedBody, VirtualAsWritten, Pure, HasInheritedProto,
+            // HasWrittenProto, Deleted, Trivial, TrivialForCall, Defaulted,
+            // ExplicitlyDefaulted, IsIneligibleOrNotSelected, Constexpr,
+            // ImplicitReturnZero, MultiVersion, LateParsed,
+            // InstantiatedFromMemberTemplate,
+            // FriendConstraintRefersToEnclosingTemplate, UsesSEHTry,
+            // IsDestroyingOperatorDelete, IsTypeAwareOperatorNewOrDelete,
+            // BodyContainsImmediateEscalatingExpressions
   Abv->Add(BitCodeAbbrevOp(BitCodeAbbrevOp::VBR, 6));    // LocEnd
   Abv->Add(BitCodeAbbrevOp(BitCodeAbbrevOp::Fixed, 32)); // ODRHash
   // This Array slurps the rest of the record. Fortunately we want to encode
@@ -3181,5 +3189,7 @@ void ASTRecordWriter::AddFunctionDefinition(const FunctionDecl *FD) {
     if (CD->getNumCtorInitializers())
       AddCXXCtorInitializers(llvm::ArrayRef(CD->init_begin(), CD->init_end()));
   }
+  if (const auto *DD = dyn_cast<CXXDestructorDecl>(FD))
+    Writer->preserveSubobjectDestructors(DD);
   AddStmt(FD->getBody());
 }

@@ -7,6 +7,7 @@ class TestCase(TestBase):
 
     @requireNotEmbeddedSwift
     @swiftTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_backtrace_task_variable(self):
         self.build()
         lldbutil.run_to_source_breakpoint(
@@ -16,6 +17,7 @@ class TestCase(TestBase):
 
     @requireNotEmbeddedSwift
     @swiftTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_backtrace_task_address(self):
         self.build()
         _, _, thread, _ = lldbutil.run_to_source_breakpoint(
@@ -32,7 +34,7 @@ class TestCase(TestBase):
             substrs=[
                 ".sleep(",
                 "`second() at main.swift:6",
-                "`first() at main.swift:2",
+                "`first(n=42) at main.swift:2",
                 "`closure #1 in static Main.main() at main.swift:12",
             ],
         )

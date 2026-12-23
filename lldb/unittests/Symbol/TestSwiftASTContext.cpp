@@ -43,7 +43,7 @@ public:
 };
 
 struct SwiftASTContextTester : public SwiftASTContext {
-  #ifndef NDEBUG
+#ifndef NDEBUG
   SwiftASTContextTester()
       : SwiftASTContext(), m_typeref_typesystem(new TypeSystemSwiftTypeRef()) {}
 #endif
@@ -74,6 +74,9 @@ TEST_F(TestSwiftASTContext, SwiftFriendlyTriple) {
 }
 
 TEST_F(TestSwiftASTContext, ApplyWorkingDir) {
+#ifdef _WIN32
+  GTEST_SKIP() << "Expects POSIX-style paths";
+#endif
   std::string abs_working_dir = "/abs/dir";
   std::string rel_working_dir = "rel/dir";
   std::string dot_working_dir = ".";
@@ -162,6 +165,9 @@ TEST_F(TestSwiftASTContext, ApplyWorkingDir) {
 }
 
 TEST_F(TestSwiftASTContext, PluginPath) {
+#ifdef _WIN32
+  GTEST_SKIP() << "Expects POSIX-style paths";
+#endif
   llvm::StringRef path(
       "/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/"
       "lib/swift/host/plugins/libFoo.dylib");
@@ -181,6 +187,9 @@ TEST_F(TestSwiftASTContext, PluginPath) {
 }
 
 TEST_F(TestSwiftASTContext, WorkingDirectoryVariousForms) {
+#ifdef _WIN32
+  GTEST_SKIP() << "Expects POSIX-style paths";
+#endif
   std::string module_map_flag = "-fmodule-map-file=module.modulemap";
   const std::vector<std::string> expected = {
       "-fmodule-map-file=/abs/dir/module.modulemap"};
@@ -261,6 +270,9 @@ const std::vector<std::string> uniqued_flags = {
 } // namespace
 
 TEST_F(ClangArgs, UniquingCollisionWithExistingFlags) {
+#ifdef _WIN32
+  GTEST_SKIP() << "Expects POSIX-style paths";
+#endif
   const std::vector<std::string> source = duplicated_flags;
   std::vector<std::string> dest = uniqued_flags;
   SwiftASTContext::AddExtraClangArgs(source, dest);
@@ -269,6 +281,9 @@ TEST_F(ClangArgs, UniquingCollisionWithExistingFlags) {
 }
 
 TEST_F(ClangArgs, UniquingCollisionWithAddedFlags) {
+#ifdef _WIN32
+  GTEST_SKIP() << "Expects POSIX-style paths";
+#endif
   const std::vector<std::string> source = duplicated_flags;
   std::vector<std::string> dest;
   SwiftASTContext::AddExtraClangArgs(source, dest);
@@ -290,6 +305,8 @@ TEST_F(ClangArgs, DoubleDash) {
 // These tests rely on SwiftASTContextTester's default constructor, which is
 // only available in assert builds (see SwiftASTContext::SwiftASTContext()).
 TEST_F(TestSwiftASTContext, IVFS) {
+#ifndef NDEBUG
+  // The mock constructor is only available in asserts mode.
   const auto *Info = testing::UnitTest::GetInstance()->current_test_info();
   llvm::SmallString<128> name;
   auto ec = llvm::sys::fs::createTemporaryFile(
@@ -325,18 +342,23 @@ TEST_F(TestSwiftASTContext, IVFS) {
 
   // Check that all ignored arguments got removed.
   EXPECT_EQ(args, expected);
+#endif
 }
 
 TEST_F(TestSwiftASTContext, GetTypeNameNullType) {
+#ifndef NDEBUG
+  // The mock constructor is only available in asserts mode.
   auto context = std::make_shared<SwiftASTContextTester>();
-  EXPECT_EQ(context->GetTypeName(nullptr, false),
-            ConstString("<invalid type>"));
+  EXPECT_EQ(context->GetTypeName(nullptr, false), "<invalid type>");
+#endif
 }
 
 TEST_F(TestSwiftASTContext, GetTypeNameFatalError) {
+#ifndef NDEBUG
+  // The mock constructor is only available in asserts mode.
   auto context = std::make_shared<SwiftASTContextTester>();
   context->RaiseFatalError("unit test error");
-  EXPECT_EQ(context->GetTypeName(nullptr, false),
-            ConstString("<invalid Swift context>"));
+  EXPECT_EQ(context->GetTypeName(nullptr, false), "<invalid Swift context>");
+#endif
 }
 #endif // NDEBUG

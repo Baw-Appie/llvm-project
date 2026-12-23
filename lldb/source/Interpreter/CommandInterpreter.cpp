@@ -24,7 +24,6 @@
 #include "Commands/CommandObjectFrame.h"
 #include "Commands/CommandObjectGUI.h"
 #include "Commands/CommandObjectHelp.h"
-#include "Commands/CommandObjectHealthcheck.h"
 #include "Commands/CommandObjectLanguage.h"
 #include "Commands/CommandObjectLog.h"
 #include "Commands/CommandObjectMemory.h"
@@ -443,6 +442,10 @@ void CommandInterpreter::Initialize() {
   if (cmd_obj_sp)
     AddAlias("bugreport", cmd_obj_sp);
 
+  cmd_obj_sp = GetCommandSPExact("language swift healthcheck");
+  if (cmd_obj_sp)
+    AddAlias("swift-healthcheck", cmd_obj_sp);
+
   alias_arguments_vector_sp = std::make_shared<OptionArgVector>();
 
   cmd_obj_sp = GetCommandSPExact("dwim-print");
@@ -592,9 +595,6 @@ void CommandInterpreter::LoadCommandDictionary() {
   REGISTER_COMMAND_OBJECT("frame", CommandObjectMultiwordFrame);
   REGISTER_COMMAND_OBJECT("gui", CommandObjectGUI);
   REGISTER_COMMAND_OBJECT("help", CommandObjectHelp);
-#ifdef LLDB_ENABLE_SWIFT
-  REGISTER_COMMAND_OBJECT("swift-healthcheck", CommandObjectHealthcheck);
-#endif
   REGISTER_COMMAND_OBJECT("log", CommandObjectLog);
   REGISTER_COMMAND_OBJECT("memory", CommandObjectMemory);
   REGISTER_COMMAND_OBJECT("platform", CommandObjectPlatform);
@@ -2105,11 +2105,16 @@ bool CommandInterpreter::HandleCommand(const char *command_line,
 
   helper.DispatchNow([&](lldb_private::telemetry::CommandInfo *info) {
     info->command_id = command_id;
-    if (Target *target = GetExecutionContext().GetTargetPtr()) {
+    // Avoid GetExecutionContext() here: it selects the current thread/frame
+    // and can trigger stack unwinding (e.g. from a background listener thread
+    // racing with attach).
+    TargetSP target_sp = m_overriden_exe_contexts.empty()
+                             ? GetSelectedTarget()
+                             : m_overriden_exe_contexts.top().GetTargetSP();
+    if (target_sp) {
       // If we have a target attached to this command, then get the UUID.
-      info->target_uuid = target->GetExecutableModule() != nullptr
-                              ? target->GetExecutableModule()->GetUUID()
-                              : UUID();
+      if (ModuleSP exe_module_sp = target_sp->GetExecutableModule())
+        info->target_uuid = exe_module_sp->GetUUID();
     }
     if (detailed_command_telemetry)
       info->original_command = original_command_string;
@@ -3448,8 +3453,11 @@ void CommandInterpreter::IOHandlerInputComplete(IOHandler &io_handler,
 
   StartHandlingCommand();
 
+  // Only push the selected execution context when a real target is selected.
+  // The command may create and select a target (e.g. "target create"), and any
+  // command it runs afterwards must see that target, not the dummy target.
   ExecutionContext exe_ctx =
-      m_debugger.GetSelectedExecutionContext(/*adopt_dummy_target=*/true);
+      m_debugger.GetSelectedExecutionContext(/*adopt_dummy_target=*/false);
   bool pushed_exe_ctx = false;
   if (exe_ctx.HasTargetScope()) {
     OverrideExecutionContext(exe_ctx);

@@ -21,8 +21,8 @@ import os
 
 class TestSwiftObjCImportedTypes(TestBase):
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipUnlessDarwin
+    @swiftClangImporterTest
+    @requireObjCFoundation
     def test_swift_objc_imported_types(self):
         """Test that we are able to deal with ObjC-imported types"""
         self.build()

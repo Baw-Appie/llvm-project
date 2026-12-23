@@ -5,8 +5,8 @@ import lldbsuite.test.lldbutil as lldbutil
 
 
 class TestSwiftObjCSuperClassNoDebugInfo(TestBase):
-    @swiftTest
-    @skipUnlessDarwin
+    @swiftClangImporterTest
+    @requireSwiftObjCInterop
     @requireNotEmbeddedSwift
     def test(self):
         self.build()

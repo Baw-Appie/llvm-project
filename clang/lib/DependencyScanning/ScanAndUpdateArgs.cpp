@@ -111,6 +111,9 @@ void dependencies::configureInvocationForCaching(CowCompilerInvocation &CI,
     // We don't need this because we save the contents of the PCH file in the
     // include tree root.
     PPOpts.ImplicitPCHInclude.clear();
+    // We don't need these because the resources of #embed directives are
+    // resolved by the include tree.
+    PPOpts.EmbedEntries.clear();
     if (FrontendOpts.ProgramAction != frontend::GeneratePCH) {
       // We don't need these because we save the contents of the predefines
       // buffer in the include tree. But if we generate a PCH file we still need
@@ -124,10 +127,11 @@ void dependencies::configureInvocationForCaching(CowCompilerInvocation &CI,
     // Clear APINotes options.
     CI.getMutAPINotesOpts().ModuleSearchPaths = {};
 
-    // Reset debug/coverage compilation directory if source paths are absolute.
+    // Reset compilation directories if source paths are absolute.
     if (!HasRelativeIncludes) {
       CodeGenOpts.DebugCompilationDir.clear();
       CodeGenOpts.CoverageCompilationDir.clear();
+      CodeGenOpts.SanitizeCompilationDir.clear();
     }
 
     // Update output paths, and clear working directory.
@@ -182,6 +186,12 @@ void DepscanPrefixMapping::remapInvocationPaths(
     Res.Replace = Mapper.map(Path, NewPath);
     return Res;
   });
+
+  // -fdebug-prefix-map applies to the remapped paths, so remap the prefixes
+  // it replaces as well to get the same debug info as without remapping.
+  if (!Invocation.getCodeGenOpts().DebugPrefixMap.empty())
+    for (auto &Entry : Invocation.getMutCodeGenOpts().DebugPrefixMap)
+      Mapper.mapInPlace(Entry.first);
 }
 
 void DepscanPrefixMapping::configurePrefixMapper(const CompilerInvocation &CI,

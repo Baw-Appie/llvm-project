@@ -9,8 +9,8 @@ class TestSwiftSystemFramework(lldbtest.TestBase):
     NO_DEBUG_INFO_TESTCASE = True
 
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipIf(oslist=no_match(["macosx"]))
+    @swiftClangImporterTest
+    @requireMacOS
     def test_system_framework(self):
         """Make sure no framework paths into /System/Library are added"""
         self.build()

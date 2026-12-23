@@ -10,6 +10,7 @@
 #define LLVM_CLANG_FRONTEND_FRONTENDOPTIONS_H
 
 #include "clang/AST/ASTDumperUtils.h"
+#include "clang/Basic/ClangIRAnalysisWarnings.h"
 #include "clang/Basic/LangStandard.h"
 #include "clang/Frontend/CommandLineSourceLoc.h"
 #include "clang/Sema/CodeCompleteOptions.h"
@@ -18,6 +19,7 @@
 #include "llvm/CAS/CASReference.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/TimeProfiler.h"
 #include <cassert>
 #include <map>
 #include <memory>
@@ -68,6 +70,9 @@ enum ActionKind {
 
   /// Emit a .cir file
   EmitCIR,
+
+  /// Emit a .cirbc file (ClangIR bytecode).
+  EmitCIRBC,
 
   /// Emit a .ll file.
   EmitLLVM,
@@ -316,6 +321,10 @@ public:
   LLVM_PREFERRED_TYPE(bool)
   unsigned PrintSupportedCPUs : 1;
 
+  /// Print the supported tuning cpus for the current target.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned PrintSupportedTuneCPUs : 1;
+
   /// Print the supported extensions for the current target.
   LLVM_PREFERRED_TYPE(bool)
   unsigned PrintSupportedExtensions : 1;
@@ -419,10 +428,6 @@ public:
   /// of gmodules with PCH and include tree.
   unsigned IncludeTreePreservePCHPath : 1;
 
-  /// Keep the diagnostic client open for receiving diagnostics after the source
-  /// files have been processed.
-  unsigned MayEmitDiagnosticsAfterProcessingSourceFiles : 1;
-
   /// When using CacheCompileJob, write a CASID for the output file.
   ///
   /// FIXME: Add clang tests for this functionality.
@@ -490,6 +495,9 @@ public:
   /// Options to control ClangIR library optimization
   std::string ClangIRLibOptOptions;
 
+  /// Analysis-based warnings listed in -fclangir-analysis-warnings=.
+  ClangIRAnalysisWarningSet ClangIRAnalysisWarnings;
+
   CodeCompleteOptions CodeCompleteOpts;
 
   /// Specifies the output format of the AST.
@@ -537,6 +545,9 @@ public:
 
   /// If given, filter dumped AST Decl nodes by this substring.
   std::string ASTDumpFilter;
+
+  /// If given, filter dumped AST Decl nodes by source file path (glob pattern).
+  std::string ASTDumpFilterPath;
 
   /// If given, enable code completion at the provided location.
   ParsedSourceLocation CodeCompletionAt;
@@ -632,6 +643,10 @@ public:
   LLVM_PREFERRED_TYPE(bool)
   unsigned TimeTraceVerbose : 1;
 
+  /// Compression mode for -ftime-trace output.
+  llvm::TimeTraceCompression TimeTraceCompress =
+      llvm::TimeTraceCompression::Infer;
+
   /// Path which stores the output files for -ftime-trace
   std::string TimeTracePath;
 
@@ -654,7 +669,6 @@ public:
         ModulesEmbedAllFiles(false), IncludeTimestamps(true),
         UseTemporary(true), CacheCompileJob(false), ForIncludeTreeScan(false),
         DisableCachedCompileJobReplay(false), IncludeTreePreservePCHPath(false),
-        MayEmitDiagnosticsAfterProcessingSourceFiles(false),
         WriteOutputAsCASID(false), WriteOutputHashXAttr(false),
         AllowPCMWithCompilerErrors(false),
         ModulesShareFileManager(true), EmitSymbolGraph(false),

@@ -5,8 +5,8 @@ import lldbsuite.test.lldbutil as lldbutil
 
 class TestSwiftObjCProtocol(TestBase):
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         """Test printing an Objective-C protocol existential member."""
         self.build()

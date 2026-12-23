@@ -7,9 +7,7 @@ class TestSwiftMissingVFSOverlay(TestBase):
 
     NO_DEBUG_INFO_TESTCASE = True
     
-    # Don't run ClangImporter tests if Clangimporter is disabled.
-    @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
-    @skipUnlessDarwin
+    @skipIfLinux
     @swiftTest
     def test(self):
         """This used to be a test for a diagnostic, however,

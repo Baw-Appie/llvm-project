@@ -17,7 +17,7 @@ class TestCase(lldbtest.TestBase):
         line_entry = frame.GetLineEntry()
         self.assertEqual(linenum, line_entry.GetLine())
 
-    @skipEmbeddedSwift
+    @skipEmbeddedSwiftOnLinux
     @swiftTest
     @skipIf(oslist=["windows"])
     def test(self):
@@ -30,17 +30,24 @@ class TestCase(lldbtest.TestBase):
         )
         bkpt.SetEnabled(False) # avoid hitting multiple locations in async breakpoints
 
-        expected_line_nums = [4]  # print(x)
-        expected_line_nums += [5, 6, 7, 8, 5, 6, 7, 8, 5]  # two runs over the loop
-        expected_line_nums += [9, 10]  # if line + if block
+        task_name = thread.GetName()
+        self.assertRegex(task_name, r"^Task \d+$")
+
+        line_offset = 4 # Line where print(x) is.
+        expected_line_nums = [0]  # print(x)
+        loop = [1, 2, 3, 4]
+        expected_line_nums += loop + loop + [1] # loop header
+        expected_line_nums += [5, 6]  # if line + if block
+
         for expected_line_num in expected_line_nums:
             thread.StepOver()
             stop_reason = thread.GetStopReason()
             self.assertStopReason(stop_reason, lldb.eStopReasonPlanComplete)
-            self.check_is_in_line(thread, expected_line_num)
+            self.check_is_in_line(thread, expected_line_num + line_offset)
             self.check_x_is_available(thread.frames[0])
+            self.assertEqual(thread.GetName(), task_name)
 
-    @skipEmbeddedSwift
+    @skipEmbeddedSwiftOnLinux
     @skipIfOutOfTreeDebugserver
     @swiftTest
     @skipIf(oslist=["windows", "linux"])

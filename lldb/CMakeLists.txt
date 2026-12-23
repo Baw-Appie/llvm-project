@@ -1,12 +1,4 @@
-cmake_minimum_required(VERSION 3.20.0)
-if("${CMAKE_VERSION}" VERSION_LESS "3.31.0")
-  message(WARNING
-    "Your CMake version is ${CMAKE_VERSION}. Starting with LLVM 24, the "
-    "minimum version of CMake required to build LLVM will become 3.31.0, and "
-    "using an older CMake will become an error. Please upgrade your CMake to "
-    "at least 3.31.0 now to avoid issues in the future.")
-endif()
-
+cmake_minimum_required(VERSION 3.31.0)
 set(LLVM_SUBPROJECT_TITLE "LLDB")
 
 if(NOT DEFINED LLVM_COMMON_CMAKE_UTILS)
@@ -42,6 +34,8 @@ if (LLVM_TARGET_IS_CROSSCOMPILE_HOST)
   set(DEFAULT_LLDB_SWIFT_SUPPORT OFF)
 endif()
 option(LLDB_ENABLE_SWIFT_SUPPORT "Enable swift support" ${DEFAULT_LLDB_SWIFT_SUPPORT})
+option(LLDB_LINK_SWIFT_COMPILER_DYLIB "Link against SwiftCompilerShared" OFF)
+set(LLDB_SWIFT_COMPILER_DYLIB_PATH "" CACHE FILEPATH "Path to SwiftCompilerShared external shared library")
 # END SWIFT MOD
 
 if(LLDB_BUILT_STANDALONE)
@@ -62,6 +56,24 @@ include(AddLLDB)
 include(LLDBLayeringCheck)
 
 # BEGIN - Swift Mods
+if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+  if (NOT LLDB_ENABLE_SWIFT_SUPPORT)
+    message(FATAL_ERROR "Cannot link swift compiler dylib if swift support is disabled.")
+  endif()
+
+  set(LLDB_SWIFT_COMPILER_DYLIB_TARGET SwiftCompilerShared)
+
+  if (LLDB_SWIFT_COMPILER_DYLIB_PATH)
+    add_library(SwiftCompilerShared_Imported SHARED IMPORTED)
+    set_target_properties(SwiftCompilerShared_Imported PROPERTIES
+      IMPORTED_LOCATION "${LLDB_SWIFT_COMPILER_DYLIB_PATH}")
+    set(LLDB_SWIFT_COMPILER_DYLIB_TARGET SwiftCompilerShared_Imported)
+  endif()
+  if (NOT TARGET ${LLDB_SWIFT_COMPILER_DYLIB_TARGET})
+    message(FATAL_ERROR "Cannot find target SwiftCompilerShared for LLDB_LINK_SWIFT_COMPILER_DYLIB nor LLDB_SWIFT_COMPILER_DYLIB_PATH")
+  endif()
+endif()
+
 if (LLDB_ENABLE_SWIFT_SUPPORT)
   if(EXISTS "${LLVM_EXTERNAL_SWIFT_SOURCE_DIR}")
      cmake_path(CONVERT "${LLVM_EXTERNAL_SWIFT_SOURCE_DIR}" TO_CMAKE_PATH_LIST NORMALIZED_LLVM_EXTERNAL_SWIFT_SOURCE_DIR NORMALIZE)
@@ -77,86 +89,12 @@ endif()
 
 set(LLDB_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-# Define the LLDB_CONFIGURATION_xxx matching the build type.
-if(uppercase_CMAKE_BUILD_TYPE STREQUAL "DEBUG" )
-  add_definitions(-DLLDB_CONFIGURATION_DEBUG)
-endif()
-
 if (WIN32)
-  add_definitions(-D_ENABLE_EXTENDED_ALIGNED_STORAGE)
   if (NOT MSVC)
     # _BSD_SOURCE is required for MinGW's getopt.h to define optreset
     add_definitions(-D_BSD_SOURCE)
   endif()
 endif()
-
-if (LLDB_ENABLE_PYTHON)
-  set(cachestring_LLDB_PYTHON_RELATIVE_PATH
-    "Path where Python modules are installed, relative to LLDB's install prefix")
-  set(cachestring_LLDB_PYTHON_EXE_RELATIVE_PATH
-    "Path to python interpreter exectuable, relative to python's install prefix")
-  set(cachestring_LLDB_PYTHON_EXT_SUFFIX
-    "Filename extension for native code python modules")
-  set(cachestring_LLDB_PYTHON_DLL_RELATIVE_PATH
-    "Relative path from LLDB executable to Python DLL directory (Windows only)")
-  set(cachestring_LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-    "Filename of Python runtime library to search for, e.g. python311.dll (Windows only)")
-
-  if (LLDB_ENABLE_PYTHON_LIMITED_API)
-    set(stable_abi "--stable-abi")
-  endif()
-
-  foreach(var LLDB_PYTHON_RELATIVE_PATH LLDB_PYTHON_EXE_RELATIVE_PATH LLDB_PYTHON_EXT_SUFFIX)
-    if(NOT DEFINED ${var} AND NOT CMAKE_CROSSCOMPILING)
-      execute_process(
-        COMMAND ${Python3_EXECUTABLE}
-          ${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/get-python-config.py
-          ${stable_abi}
-          ${var}
-        OUTPUT_VARIABLE value
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-      file(TO_CMAKE_PATH "${value}" value)
-      set(${var} ${value} CACHE STRING ${cachestring_${var}})
-    else()
-      if ("${${var}}" STREQUAL "")
-        message(FATAL_ERROR
-          "Crosscompiling LLDB with Python requires manually setting ${var}.")
-      endif()
-    endif()
-  endforeach()
-  # Make sure lldb extension has "_d" suffix on Windows in Debug mode.
-  if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL Debug)
-    string(SUBSTRING ${LLDB_PYTHON_EXT_SUFFIX} 0 2 FIRST_2_CHARS)
-    # Add "_d" manually if LLDB_PYTHON_EXT_SUFFIX lacks it due to release Python configuration.
-    if(NOT FIRST_2_CHARS STREQUAL "_d")
-      set(LLDB_PYTHON_EXT_SUFFIX "_d${LLDB_PYTHON_EXT_SUFFIX}")
-    endif()
-  endif()
-  if(WIN32)
-    # On Windows, FindPython3 doesn't reliably expose the runtime DLL path,
-    # only the import library. CPython's DLL naming is standard.
-    if(LLDB_ENABLE_PYTHON_LIMITED_API)
-      if(MINGW)
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "libpython${Python3_VERSION_MAJOR}.dll")
-      else()
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "python${Python3_VERSION_MAJOR}.dll")
-      endif()
-    else()
-      if(MINGW)
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "libpython${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}.dll")
-      else()
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "python${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR}.dll")
-      endif()
-    endif()
-    message(STATUS "LLDB Python runtime DLL: ${LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME} "
-                   "(Python3_VERSION=${Python3_VERSION}, "
-                   "limited_api=${LLDB_ENABLE_PYTHON_LIMITED_API})")
-  endif()
-endif ()
 
 if (LLDB_ENABLE_LUA)
   set(LLDB_LUA_DEFAULT_RELATIVE_PATH "lib/lua/${LUA_VERSION_MAJOR}.${LUA_VERSION_MINOR}")
@@ -230,7 +168,11 @@ endif()
 if(LLDB_INCLUDE_TESTS)
   add_subdirectory(test)
   if (LLDB_INCLUDE_UNITTESTS)
-    add_subdirectory(unittests)
+    if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+      message(WARNING "Unittests do not yet work when building LLDB with the swift compiler dylib. They will not be enabled.")
+    else()
+      add_subdirectory(unittests)
+    endif()
   endif()
   add_subdirectory(utils)
 endif()

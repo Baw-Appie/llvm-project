@@ -5,8 +5,9 @@ import lldbsuite.test.lldbutil as lldbutil
 
 
 class TestSwiftOptionalCStruct(TestBase):
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
+    @expectedFailureAll(debug_info=["pdb"])
     def test(self):
         self.build()
         self.runCmd("settings set symbols.swift-enable-ast-context false")

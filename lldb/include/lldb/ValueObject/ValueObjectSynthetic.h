@@ -39,11 +39,11 @@ public:
 
   llvm::Expected<uint64_t> GetByteSize() override;
 
-  ConstString GetTypeName() override;
+  std::string GetTypeName() override;
 
-  ConstString GetQualifiedTypeName() override;
+  std::string GetQualifiedTypeName() override;
 
-  ConstString GetDisplayTypeName() override;
+  std::string GetDisplayTypeName() override;
 
   bool MightHaveChildren() override;
 
@@ -111,8 +111,7 @@ public:
 
   lldb::ValueObjectSP
   GetSyntheticChildAtOffset(uint32_t offset, const CompilerType &type,
-                            bool can_create,
-                            ConstString name = ConstString()) override {
+                            bool can_create, std::string name = {}) override {
     if (m_parent)
       return m_parent->GetSyntheticChildAtOffset(offset, type, can_create,
                                                  name);
@@ -181,7 +180,7 @@ protected:
   // solution.
   uint32_t m_synthetic_children_count;
 
-  ConstString m_parent_type_name;
+  std::string m_parent_type_name;
 
   LazyBool m_might_have_children;
 
@@ -192,6 +191,10 @@ private:
   ValueObjectSynthetic(ValueObject &parent, lldb::SyntheticChildrenSP filter);
 
   void CopyValueData(ValueObject *source);
+
+  /// Warn, once per session, that the provider returned a child that our
+  /// ClusterManager does not own.
+  void WarnAboutForeignChild(ValueObject &child, bool is_root);
 
   ValueObjectSynthetic(const ValueObjectSynthetic &) = delete;
   const ValueObjectSynthetic &operator=(const ValueObjectSynthetic &) = delete;

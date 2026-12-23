@@ -8,7 +8,7 @@ from lldbsuite.test.decorators import *
 
 class TestSwiftForwardInteropStepping(TestBase):
 
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
     def test_step_into_constructor(self):
         """ Test that stepping into a simple C++ constructor works"""
@@ -16,9 +16,6 @@ class TestSwiftForwardInteropStepping(TestBase):
         
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
             self, 'Break here for constructor', lldb.SBFileSpec('main.swift'))
-
-        # FIXME: this step over shouldn't be necessary (rdar://105569287)
-        thread.StepOver()
 
         name = thread.frames[0].GetFunctionName()
         self.assertIn('testContructor', name)
@@ -29,7 +26,7 @@ class TestSwiftForwardInteropStepping(TestBase):
         name = thread.frames[0].GetFunctionName()
         self.assertIn('testContructor', name)
 
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
     def test_step_over_constructor(self):
         """ Test that stepping over a simple C++ constructor works"""
@@ -38,17 +35,13 @@ class TestSwiftForwardInteropStepping(TestBase):
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
             self, 'Break here for constructor', lldb.SBFileSpec('main.swift'))
 
-        # FIXME: this step over shouldn't be necessary (rdar://105569287)
-        thread.StepOver()
-
         name = thread.frames[0].GetFunctionName()
         self.assertIn('testContructor', name)
         thread.StepOver()
         name = thread.frames[0].GetFunctionName()
         self.assertIn('testContructor', name)
 
-    @skipEmbeddedSwift
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
     def test_step_into_extension(self):
         """ Test that stepping into a C++ function defined in an extension works"""
@@ -66,7 +59,7 @@ class TestSwiftForwardInteropStepping(TestBase):
         name = thread.frames[0].GetFunctionName()
         self.assertIn('testClassWithExtension', name)
 
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
     def test_step_over_extension(self):
         """ Test that stepping over a C++ function defined in an extension works"""

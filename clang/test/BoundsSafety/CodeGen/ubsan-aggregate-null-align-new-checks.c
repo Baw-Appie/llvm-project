@@ -67,37 +67,37 @@ void test_lhs_ptrcheck_deref(AGG *dest) {
 // STRUCT-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // STRUCT-NEXT:    call void @llvm.memset.p0.i64(ptr align 4 [[LOCAL]], i8 0, i64 4, i1 false)
 // STRUCT-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[TMP0]], i64 4
-// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6:[0-9]+]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT]]:
 // STRUCT-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP1]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT2]]:
 // STRUCT-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP3]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT4]]:
 // STRUCT-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -122,37 +122,37 @@ void test_lhs_ptrcheck_deref(AGG *dest) {
 // UNION-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // UNION-NEXT:    call void @llvm.memset.p0.i64(ptr align 4 [[LOCAL]], i8 0, i64 4, i1 false)
 // UNION-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[TMP0]], i64 4
-// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[UNION_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// UNION-NEXT:    [[TMP4:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// UNION-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // UNION-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6:[0-9]+]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT]]:
 // UNION-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP1]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT2]]:
 // UNION-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP3]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT4]]:
 // UNION-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -228,37 +228,37 @@ void test_rhs_ptrcheck_deref(AGG *src) {
 // STRUCT-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // STRUCT-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // STRUCT-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[TMP0]], i64 4
-// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT]]:
 // STRUCT-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP1]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT2]]:
 // STRUCT-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP3]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT4]]:
 // STRUCT-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -282,37 +282,37 @@ void test_rhs_ptrcheck_deref(AGG *src) {
 // UNION-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // UNION-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // UNION-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[TMP0]], i64 4
-// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[UNION_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// UNION-NEXT:    [[TMP4:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// UNION-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // UNION-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT]]:
 // UNION-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP1]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT2]]:
 // UNION-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP3]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT4]]:
 // UNION-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -388,37 +388,37 @@ void test_init_from_ptr(AGG *src) {
 // STRUCT-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // STRUCT-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // STRUCT-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[TMP0]], i64 4
-// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// STRUCT-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// STRUCT-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // STRUCT-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// STRUCT-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // STRUCT-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// STRUCT-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // STRUCT-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT]]:
 // STRUCT-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP1]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT2]]:
 // STRUCT-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP3]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT4]]:
 // STRUCT-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -442,37 +442,37 @@ void test_init_from_ptr(AGG *src) {
 // UNION-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // UNION-NEXT:    store ptr [[ARR]], ptr [[ARR_ADDR]], align 8
 // UNION-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[ARR_ADDR]], align 8
-// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[TMP0]], i64 4
-// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[ADD_PTR:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 16
+// UNION-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    store ptr [[ADD_PTR]], ptr [[TMP2]], align 8
-// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// UNION-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // UNION-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[UNION_AGG]], ptr [[WIDE_PTR_PTR]], i64 0
-// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 0
+// UNION-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // UNION-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// UNION-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // UNION-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// UNION-NEXT:    [[TMP4:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// UNION-NEXT:    [[TMP4:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // UNION-NEXT:    [[TMP5:%.*]] = icmp ule ptr [[TMP4]], [[WIDE_PTR_UB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP5]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT]]:
 // UNION-NEXT:    [[TMP6:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP4]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP6]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP1]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT2]]:
 // UNION-NEXT:    [[TMP7:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP7]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP3]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT4]]:
 // UNION-NEXT:    [[TMP8:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -499,26 +499,26 @@ void test_init_from_array(AGG arr[4]) {
 // STRUCT-NEXT:  [[ENTRY:.*:]]
 // STRUCT-NEXT:    [[ARR:%.*]] = alloca [4 x [[STRUCT_AGG:%.*]]], align 16
 // STRUCT-NEXT:    [[LOCAL:%.*]] = alloca [[STRUCT_AGG]], align 4
-// STRUCT-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds [4 x [[STRUCT_AGG]]], ptr [[ARR]], i64 0, i64 0
-// STRUCT-NEXT:    [[UPPER:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[ARRAYDECAY]], i64 4
-// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYDECAY]], i64 4
-// STRUCT-NEXT:    [[TMP0:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// STRUCT-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY]], i64 16
+// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[ARRAYDECAY]], i64 16
+// STRUCT-NEXT:    [[TMP0:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    [[TMP1:%.*]] = icmp ule ptr [[TMP0]], [[UPPER]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT]]:
 // STRUCT-NEXT:    [[TMP2:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP0]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP1]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT2]]:
 // STRUCT-NEXT:    [[TMP3:%.*]] = icmp uge ptr [[ARRAYIDX]], [[ARRAYDECAY]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP3]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP3]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT4]]:
 // STRUCT-NEXT:    [[TMP4:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -539,26 +539,26 @@ void test_init_from_array(AGG arr[4]) {
 // UNION-NEXT:  [[ENTRY:.*:]]
 // UNION-NEXT:    [[ARR:%.*]] = alloca [4 x [[UNION_AGG:%.*]]], align 16
 // UNION-NEXT:    [[LOCAL:%.*]] = alloca [[UNION_AGG]], align 4
-// UNION-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds [4 x [[UNION_AGG]]], ptr [[ARR]], i64 0, i64 0
-// UNION-NEXT:    [[UPPER:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[ARRAYDECAY]], i64 4
-// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYDECAY]], i64 4
-// UNION-NEXT:    [[TMP0:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// UNION-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// UNION-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY]], i64 16
+// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[ARRAYDECAY]], i64 16
+// UNION-NEXT:    [[TMP0:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // UNION-NEXT:    [[TMP1:%.*]] = icmp ule ptr [[TMP0]], [[UPPER]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT]]:
 // UNION-NEXT:    [[TMP2:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP0]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP1]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT2]]:
 // UNION-NEXT:    [[TMP3:%.*]] = icmp uge ptr [[ARRAYIDX]], [[ARRAYDECAY]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP3]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP3]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT4]]:
 // UNION-NEXT:    [[TMP4:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -588,26 +588,26 @@ void test_oob_rhs(void) {
 // STRUCT-NEXT:    [[ARR:%.*]] = alloca [4 x [[STRUCT_AGG:%.*]]], align 16
 // STRUCT-NEXT:    [[LOCAL:%.*]] = alloca [[STRUCT_AGG]], align 4
 // STRUCT-NEXT:    call void @llvm.memset.p0.i64(ptr align 4 [[LOCAL]], i8 0, i64 4, i1 false)
-// STRUCT-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds [4 x [[STRUCT_AGG]]], ptr [[ARR]], i64 0, i64 0
-// STRUCT-NEXT:    [[UPPER:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[ARRAYDECAY]], i64 4
-// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYDECAY]], i64 4
-// STRUCT-NEXT:    [[TMP0:%.*]] = getelementptr [[STRUCT_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// STRUCT-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY]], i64 16
+// STRUCT-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[ARRAYDECAY]], i64 16
+// STRUCT-NEXT:    [[TMP0:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    [[TMP1:%.*]] = icmp ule ptr [[TMP0]], [[UPPER]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT]]:
 // STRUCT-NEXT:    [[TMP2:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP0]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP1]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT2]]:
 // STRUCT-NEXT:    [[TMP3:%.*]] = icmp uge ptr [[ARRAYIDX]], [[ARRAYDECAY]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    br i1 [[TMP3]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // STRUCT:       [[TRAP3]]:
-// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// STRUCT-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // STRUCT-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // STRUCT:       [[CONT4]]:
 // STRUCT-NEXT:    [[TMP4:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -621,8 +621,8 @@ void test_oob_rhs(void) {
 // STRUCT-NEXT:    unreachable, {{!nosanitize ![0-9]+}}
 // STRUCT:       [[CONT5]]:
 // STRUCT-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 16 [[ARRAYIDX]], ptr align 4 [[LOCAL]], i64 4, i1 false)
-// STRUCT-NEXT:    [[ARRAYDECAY6:%.*]] = getelementptr inbounds [4 x [[STRUCT_AGG]]], ptr [[ARR]], i64 0, i64 0
-// STRUCT-NEXT:    [[UPPER7:%.*]] = getelementptr inbounds [[STRUCT_AGG]], ptr [[ARRAYDECAY6]], i64 4
+// STRUCT-NEXT:    [[ARRAYDECAY6:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// STRUCT-NEXT:    [[UPPER7:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY6]], i64 16
 // STRUCT-NEXT:    ret void
 //
 // UNION-LABEL: define dso_local void @test_oob_lhs(
@@ -631,26 +631,26 @@ void test_oob_rhs(void) {
 // UNION-NEXT:    [[ARR:%.*]] = alloca [4 x [[UNION_AGG:%.*]]], align 16
 // UNION-NEXT:    [[LOCAL:%.*]] = alloca [[UNION_AGG]], align 4
 // UNION-NEXT:    call void @llvm.memset.p0.i64(ptr align 4 [[LOCAL]], i8 0, i64 4, i1 false)
-// UNION-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds [4 x [[UNION_AGG]]], ptr [[ARR]], i64 0, i64 0
-// UNION-NEXT:    [[UPPER:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[ARRAYDECAY]], i64 4
-// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYDECAY]], i64 4
-// UNION-NEXT:    [[TMP0:%.*]] = getelementptr [[UNION_AGG]], ptr [[ARRAYIDX]], i64 1, {{!annotation ![0-9]+}}
+// UNION-NEXT:    [[ARRAYDECAY:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// UNION-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY]], i64 16
+// UNION-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[ARRAYDECAY]], i64 16
+// UNION-NEXT:    [[TMP0:%.*]] = getelementptr i8, ptr [[ARRAYIDX]], i64 4, {{!annotation ![0-9]+}}
 // UNION-NEXT:    [[TMP1:%.*]] = icmp ule ptr [[TMP0]], [[UPPER]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT]]:
 // UNION-NEXT:    [[TMP2:%.*]] = icmp ule ptr [[ARRAYIDX]], [[TMP0]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP1]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT2]]:
 // UNION-NEXT:    [[TMP3:%.*]] = icmp uge ptr [[ARRAYIDX]], [[ARRAYDECAY]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    br i1 [[TMP3]], label %[[CONT4:.*]], label %[[TRAP3:.*]], {{!prof ![0-9]+}}, {{!annotation ![0-9]+}}
 // UNION:       [[TRAP3]]:
-// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR5]], {{!annotation ![0-9]+}}
+// UNION-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR6]], {{!annotation ![0-9]+}}
 // UNION-NEXT:    unreachable, {{!annotation ![0-9]+}}
 // UNION:       [[CONT4]]:
 // UNION-NEXT:    [[TMP4:%.*]] = icmp ne ptr [[ARRAYIDX]], null, {{!nosanitize ![0-9]+}}
@@ -664,8 +664,8 @@ void test_oob_rhs(void) {
 // UNION-NEXT:    unreachable, {{!nosanitize ![0-9]+}}
 // UNION:       [[CONT5]]:
 // UNION-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 16 [[ARRAYIDX]], ptr align 4 [[LOCAL]], i64 4, i1 false)
-// UNION-NEXT:    [[ARRAYDECAY6:%.*]] = getelementptr inbounds [4 x [[UNION_AGG]]], ptr [[ARR]], i64 0, i64 0
-// UNION-NEXT:    [[UPPER7:%.*]] = getelementptr inbounds [[UNION_AGG]], ptr [[ARRAYDECAY6]], i64 4
+// UNION-NEXT:    [[ARRAYDECAY6:%.*]] = getelementptr inbounds i8, ptr [[ARR]], i64 0
+// UNION-NEXT:    [[UPPER7:%.*]] = getelementptr inbounds i8, ptr [[ARRAYDECAY6]], i64 16
 // UNION-NEXT:    ret void
 //
 void test_oob_lhs(void) {

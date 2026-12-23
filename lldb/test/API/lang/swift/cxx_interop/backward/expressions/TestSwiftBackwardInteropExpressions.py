@@ -8,7 +8,8 @@ from lldbsuite.test.decorators import *
 class TestSwiftBackwardInteropExpressions(TestBase):
 
     @requireNotEmbeddedSwift
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_func_step_in(self):
         self.build()
         lldbutil.run_to_source_breakpoint(

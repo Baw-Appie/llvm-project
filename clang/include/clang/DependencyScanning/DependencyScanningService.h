@@ -10,6 +10,7 @@
 #define LLVM_CLANG_DEPENDENCYSCANNING_DEPENDENCYSCANNINGSERVICE_H
 
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/Basic/BitmaskEnum.h"
 #include "clang/CAS/CASOptions.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
 #include "clang/DependencyScanning/InProcessModuleCache.h"
@@ -114,11 +115,15 @@ struct DependencyScanningServiceOptions {
   bool AsyncScanModules = false;
   /// The build session timestamp for validate-once-per-build-session logic.
   std::time_t BuildSessionTimestamp; // = std::chrono::system_clock::now();
-  /// Whether to automatically flush the module cache from memory to disk at the
-  /// end of the service lifetime.
+  /// Whether to automatically flush the module cache from memory to disk. PCMs
+  /// get flushed on a background thread as soon as they're built.
   bool FlushModuleCache = true;
   /// Whether the caching VFS should cache missing filesystem entries.
   bool CacheNegativeStats = shouldCacheNegativeStatsDefault();
+  /// Whether scanning modules validate their directory deps against paths
+  /// reported via \c DependencyScanningService::addInvalidatedPath instead of
+  /// the filesystem.
+  bool ValidateAgainstInvalidatedPaths = false;
   /// Whether the scanner should mimic the behavior of the compilation itself.
   /// This enables generation of dependency files, and emission of full
   /// diagnostics.
@@ -132,11 +137,27 @@ struct DependencyScanningServiceOptions {
 /// is used by the individual dependency scanning workers.
 class DependencyScanningService {
 public:
-  explicit DependencyScanningService(DependencyScanningServiceOptions Opts);
+  explicit DependencyScanningService(DependencyScanningServiceOptions Opts)
+      : Opts(std::move(Opts)), Logger(this->Opts.LogPath) {
+    ModCacheEntries.ValidateAgainstInvalidatedPaths =
+        this->Opts.ValidateAgainstInvalidatedPaths;
+    ModCacheEntries.BuildSessionTimestamp = this->Opts.BuildSessionTimestamp;
+    if (this->Opts.FlushModuleCache)
+      ModCacheEntries.startBackgroundFlushing(Logger);
+    // Include-tree compilation completely subsumes header search and VFS
+    // optimizations due to how it works. Disable these optimizations so we're
+    // not doing unneeded work.
+    if (std::holds_alternative<IncludeTreeCompilation>(this->Opts.Compilation))
+      this->Opts.OptimizeArgs &=
+          ~ScanningOptimizations::FullIncludeTreeIrrelevant;
+  }
 
   ~DependencyScanningService() {
-    if (Opts.FlushModuleCache)
-      ModCacheEntries.flush();
+    if (Opts.FlushModuleCache) {
+      ModCacheEntries.stopBackgroundFlushing();
+      // TODO: Consider allowing clients to skip this to terminate ASAP.
+      ModCacheEntries.flushLeftovers(Logger);
+    }
   }
 
   const DependencyScanningServiceOptions &getOpts() const { return Opts; }
@@ -146,6 +167,21 @@ public:
   }
 
   ModuleCacheEntries &getModuleCacheEntries() { return ModCacheEntries; }
+
+  /// Add a path that changed since the previous scan, so that cached scanning
+  /// modules depending on it are rebuilt. Requires
+  /// \c ValidateAgainstInvalidatedPaths.
+  ///
+  /// Only directories are currently checked. \p Path is compared textually
+  /// against \c ModuleDeps::DirectoryDeps, so it must be spelled the same way:
+  /// absolute, with dots removed, and without resolving symlinks. It is never
+  /// accessed on disk. Modules built since \c BuildSessionTimestamp are
+  /// considered up to date with it.
+  void addInvalidatedPath(StringRef Path) {
+    assert(Opts.ValidateAgainstInvalidatedPaths &&
+           "invalidated paths are only checked when validating against them");
+    ModCacheEntries.addInvalidatedPath(Path);
+  }
 
   CASOptions getCASOpts() const;
   std::shared_ptr<cas::ObjectStore> getCAS() const;

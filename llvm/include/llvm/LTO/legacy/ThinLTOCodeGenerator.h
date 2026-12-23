@@ -41,6 +41,7 @@ class TargetMachine;
 /// implementation.
 namespace ThinLTOCodeGeneratorImpl {
 struct TargetMachineBuilder;
+template <class T> class Awaitable;
 }
 
 /// Helper to gather options relevant to the target machine creation
@@ -63,15 +64,15 @@ public:
 
   virtual ErrorOr<std::unique_ptr<MemoryBuffer>> tryLoadingBuffer() = 0;
   virtual void write(const MemoryBuffer &OutputBuffer) = 0;
-  virtual Error writeObject(const MemoryBuffer &OutputBuffer,
-                            StringRef OutputPath);
+  LLVM_ABI virtual Error writeObject(const MemoryBuffer &OutputBuffer,
+                                     StringRef OutputPath);
   virtual std::optional<std::unique_ptr<MemoryBuffer>> getMappedBuffer() {
     return std::nullopt;
   }
 
   virtual ~ModuleCacheEntry() {}
 
-  static std::optional<std::string> computeCacheKey(
+  LLVM_ABI static std::optional<std::string> computeCacheKey(
       const ModuleSummaryIndex &Index, StringRef ModuleID,
       const FunctionImporter::ImportMapTy &ImportList,
       const FunctionImporter::ExportSetTy &ExportList,
@@ -90,6 +91,17 @@ public:
 /// codegenerator.
 class ThinLTOCodeGenerator {
 public:
+  /// The target machines and the LLVMContexts that run() creates read
+  /// \p LibraryOptions, which must outlive the generator.
+  explicit ThinLTOCodeGenerator(const cl::LibraryOptionsContext &LibraryOptions)
+      : LibraryOptions(LibraryOptions) {
+    TMBuilder.Options.MCOptions.LibraryOptions = &LibraryOptions;
+  }
+
+  /// Waits for the asynchronous cache requests that are still in flight, for
+  /// a limited time.
+  LLVM_ABI ~ThinLTOCodeGenerator();
+
   /// Add given module to the code generator.
   LLVM_ABI void addModule(StringRef Identifier, StringRef Data);
 
@@ -171,21 +183,21 @@ public:
       CAS,
       PluginCAS,
       RemoteService,
-    } Type;
+    } Type = CacheType::CacheDirectory;
     std::shared_ptr<cas::ObjectStore> CAS;
     std::shared_ptr<cas::ActionCache> Cache;
     std::optional<cas::remote::ClientServices> Service;
 
     // Init the CAS and Cache
-    Error startCache();
+    LLVM_ABI Error startCache();
   };
 
   /// Provide a path to a directory where to store the cached files for
   /// incremental build.
-  Error setCacheDir(std::string Path);
+  LLVM_ABI Error setCacheDir(std::string Path);
 
   /// Create a cache entry for the module
-  std::unique_ptr<ModuleCacheEntry> createModuleCacheEntry(
+  LLVM_ABI std::unique_ptr<ModuleCacheEntry> createModuleCacheEntry(
       const ModuleSummaryIndex &Index, StringRef ModuleID, StringRef OutputPath,
       const FunctionImporter::ImportMapTy &ImportList,
       const FunctionImporter::ExportSetTy &ExportList,
@@ -255,7 +267,7 @@ public:
 
   /// Set the path to a directory where to save temporaries from the remote
   /// service.
-  void setRemoteServiceTempsDir(std::string Path);
+  LLVM_ABI void setRemoteServiceTempsDir(std::string Path);
 
   /// Set the path to a directory where to save generated object files. This
   /// path can be used by a linker to request on-disk files instead of in-memory
@@ -274,6 +286,7 @@ public:
   /// TargetMachine options
   void setTargetOptions(TargetOptions Options) {
     TMBuilder.Options = std::move(Options);
+    TMBuilder.Options.MCOptions.LibraryOptions = &LibraryOptions;
   }
 
   /// Enable the Freestanding mode: indicate that the optimizer should not
@@ -376,6 +389,8 @@ public:
   /**@}*/
 
 private:
+  const cl::LibraryOptionsContext &LibraryOptions;
+
   /// Helper factory to build a TargetMachine
   ThinLTOCodeGeneratorImpl::TargetMachineBuilder TMBuilder;
 
@@ -399,6 +414,13 @@ private:
 
   /// Control the caching behavior.
   CachingOptions CacheOptions;
+
+  /// The number of asynchronous requests to the CAS of CacheOptions that are
+  /// in flight. The CAS has to outlive them, because releasing its last
+  /// reference from the callback of a request would dispose of a plugin CAS
+  /// from one of the plugin's threads.
+  std::shared_ptr<ThinLTOCodeGeneratorImpl::Awaitable<std::size_t>>
+      PendingCASRequests;
 
   /// Path to a directory to save the temporary bitcode files.
   std::string SaveTempsDir;

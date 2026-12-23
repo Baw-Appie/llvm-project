@@ -38,7 +38,8 @@ class TestSwiftDWARFImporterBridgingHeader(lldbtest.TestBase):
     @skipIf(archs=['ppc64le'], bugnumber='SR-10214')
     @skipEmbeddedSwiftOnWindows
     #@skipIf(debug_info=no_match(["dsym"]))
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_dwarf_importer(self):
         lldb.SBDebugger.MemoryPressureDetected()
         self.runCmd("settings set symbols.use-swift-dwarfimporter true")

@@ -43,7 +43,7 @@ define void @bounds_for_loop(ptr %dst, ptr %src, i64 %x, i64 %y) {
 ; CHECK-NEXT:    [[LD_6:%.*]] = load i16, ptr [[SRC_X]], align 2
 ; CHECK-NEXT:    [[EXT_1:%.*]] = zext i16 [[LD_6]] to i32
 ; CHECK-NEXT:    store i32 [[EXT_1]], ptr [[DST_Y]], align 4
-; CHECK-NEXT:    [[IV_NEXT]] = add nsw i64 [[IV]], 1
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
 ; CHECK-NEXT:    [[GEP:%.*]] = getelementptr inbounds i32, ptr [[SRC]], i64 [[IV_NEXT]]
 ; CHECK-NEXT:    [[LD_7:%.*]] = load i32, ptr [[GEP]], align 4
 ; CHECK-NEXT:    store i32 [[LD_7]], ptr [[DST_X]], align 4
@@ -189,7 +189,8 @@ define i1 @checked_index_from_invoke(ptr %src, i16 %n) personality ptr @__gxx_pe
 ; CHECK-NEXT:            to label %[[CONT:.*]] unwind label %[[LPAD:.*]]
 ; CHECK:       [[CONT]]:
 ; CHECK-NEXT:    [[CMP_IDX:%.*]] = icmp ult i32 [[IDX]], [[N_EXT]]
-; CHECK-NEXT:    [[SRC_IDX:%.*]] = getelementptr i32, ptr [[SRC]], i32 [[IDX]]
+; CHECK-NEXT:    [[SRC_IDX_IDX:%.*]] = sext i32 [[IDX]] to i64
+; CHECK-NEXT:    [[SRC_IDX:%.*]] = getelementptr i32, ptr [[SRC]], i64 [[SRC_IDX_IDX]]
 ; CHECK-NEXT:    br i1 [[CMP_IDX]], label %[[THEN:.*]], label %[[ELSE:.*]]
 ; CHECK:       [[THEN]]:
 ; CHECK-NEXT:    ret i1 true
@@ -210,7 +211,8 @@ entry:
 
 cont:
   %cmp.idx = icmp ult i32 %idx, %n.ext
-  %src.idx = getelementptr i32, ptr %src, i32 %idx
+  %src.idx.idx = sext i32 %idx to i64
+  %src.idx = getelementptr i32, ptr %src, i64 %src.idx.idx
   br i1 %cmp.idx, label %then, label %else
 
 then:
@@ -286,7 +288,8 @@ define i1 @checked_index_from_callbr(ptr %src, i16 %n) {
 ; CHECK-NEXT:            to label %[[CONT:.*]] [label %[[INDIRECT:.*]]]
 ; CHECK:       [[CONT]]:
 ; CHECK-NEXT:    [[CMP_IDX:%.*]] = icmp ult i32 [[IDX]], [[N_EXT]]
-; CHECK-NEXT:    [[SRC_IDX:%.*]] = getelementptr i32, ptr [[SRC]], i32 [[IDX]]
+; CHECK-NEXT:    [[SRC_IDX_IDX:%.*]] = sext i32 [[IDX]] to i64
+; CHECK-NEXT:    [[SRC_IDX:%.*]] = getelementptr i32, ptr [[SRC]], i64 [[SRC_IDX_IDX]]
 ; CHECK-NEXT:    br i1 [[CMP_IDX]], label %[[THEN:.*]], label %[[ELSE:.*]]
 ; CHECK:       [[THEN]]:
 ; CHECK-NEXT:    ret i1 true
@@ -305,7 +308,8 @@ entry:
 
 cont:
   %cmp.idx = icmp ult i32 %idx, %n.ext
-  %src.idx = getelementptr i32, ptr %src, i32 %idx
+  %src.idx.idx = sext i32 %idx to i64
+  %src.idx = getelementptr i32, ptr %src, i64 %src.idx.idx
   br i1 %cmp.idx, label %then, label %else
 
 then:

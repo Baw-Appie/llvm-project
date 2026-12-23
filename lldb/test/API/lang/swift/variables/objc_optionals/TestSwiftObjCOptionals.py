@@ -21,8 +21,8 @@ import os
 
 class TestSwiftObjCOptionalType(TestBase):
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipUnlessDarwin
+    @swiftClangImporterTest
+    @requireSwiftObjCInterop
     def test_swift_objc_optional_type(self):
         """Check formatting for T? and T! when T is an ObjC type"""
         self.build()

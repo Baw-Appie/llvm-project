@@ -51,6 +51,15 @@ public:
   GetPossibleFormattersMatches(ValueObject &valobj,
                                lldb::DynamicValueType use_dynamic) override;
 
+  std::vector<lldb::LanguageType>
+  GetFormatterLanguages(lldb::LanguageType language) const override;
+
+  bool IsCategoryApplicable(lldb::LanguageType category_language,
+                            lldb::LanguageType valobj_language) const override;
+
+  std::unique_ptr<OptionGroupLanguageExpression>
+  CreateExpressionOptions() override;
+
   std::unique_ptr<TypeScavenger> GetTypeScavenger() override;
 
   const char *GetLanguageSpecificTypeLookupHelp() override;
@@ -122,7 +131,10 @@ public:
   std::pair<lldb::FunctionNameType, std::optional<ConstString>>
   GetFunctionNameInfo(ConstString name) const override;
 
-  std::string GetParentNameIfClosure(Function &func) const override;
+  std::string
+  GetMissingVariableDiagnostic(llvm::StringRef name,
+                               const SymbolContext &sc) const override;
+
   //------------------------------------------------------------------
   // Static Functions
   //------------------------------------------------------------------
@@ -136,6 +148,16 @@ public:
 
   bool SymbolNameFitsToLanguage(const Mangled &mangled) const override;
 
+  DemangledName DemangleSymbol(ConstString mangled,
+                               Mangled::ManglingScheme scheme,
+                               const DemangleOptions &options) const override;
+
+  std::unique_ptr<MangledNameParser>
+  CreateMangledNameParser(Mangled::ManglingScheme scheme) const override;
+
+  ConstString GetDisplayDemangledName(const Mangled &mangled,
+                                      const SymbolContext *sc) const override;
+
   llvm::StringRef GetInstanceName() override { return "self"; }
 
   bool HandleFrameFormatVariable(const SymbolContext &sc,
@@ -144,6 +166,8 @@ public:
                                  Stream &s) override;
 
   FormatEntity::Entry GetFunctionNameFormat() const override;
+
+  std::string GetVersionInfo() const override;
 
   /// Override that skips breakpoints inside await resume ("Q") async funclets.
   void FilterForLineBreakpoints(

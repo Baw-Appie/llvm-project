@@ -150,6 +150,51 @@ LLDBMemoryReader::getSymbolAddress(const std::string &name) {
       load_addr, swift::remote::RemoteAddress::DefaultAddressSpace);
 }
 
+swift::remote::RemoteAddress
+LLDBMemoryReader::getSymbolAddress(swift::remote::RemoteAddress image_start,
+                                   const std::string &name) {
+  if (name.empty())
+    return swift::remote::RemoteAddress();
+  Log *log = GetLog(LLDBLog::Types);
+
+  Target &target = m_process.GetTarget();
+  Address image_addr;
+  if (!target.ResolveLoadAddress(image_start.getRawAddress(), image_addr)) {
+    LLDB_LOG(log, "[MemoryReader] could not resolve image start {0:x} for {1}",
+             image_start.getRawAddress(), name);
+    return swift::remote::RemoteAddress();
+  }
+
+  ModuleSP module_sp = image_addr.GetModule();
+  if (!module_sp) {
+    LLDB_LOG(log, "[MemoryReader] no module at image start {0:x} for {1}",
+             image_start.getRawAddress(), name);
+    return swift::remote::RemoteAddress();
+  }
+
+  ConstString name_cs(name.c_str(), name.size());
+  SymbolContextList sc_list;
+  module_sp->FindSymbolsWithNameAndType(name_cs, lldb::eSymbolTypeAny, sc_list);
+
+  SymbolContext sym_ctx;
+  for (size_t idx = 0, e = sc_list.GetSize(); idx < e; ++idx) {
+    if (!sc_list.GetContextAtIndex(idx, sym_ctx) || !sym_ctx.symbol)
+      continue;
+    if (sym_ctx.symbol->GetType() == lldb::eSymbolTypeUndefined)
+      continue;
+    auto load_addr = sym_ctx.symbol->GetLoadAddress(&target);
+    if (load_addr == LLDB_INVALID_ADDRESS)
+      continue;
+    LLDB_LOG_VERBOSE(log, "[MemoryReader] {0} resolved to {1:x} within image",
+                     name, load_addr);
+    return swift::remote::RemoteAddress(
+        load_addr, swift::remote::RemoteAddress::DefaultAddressSpace);
+  }
+  LLDB_LOG(log, "[MemoryReader] symbol resolution failed for {0} in image",
+           name);
+  return swift::remote::RemoteAddress();
+}
+
 std::unique_ptr<swift::SwiftObjectFileFormat>
 GetSwiftObjectFileFormat(llvm::Triple::ObjectFormatType obj_format_type) {
   std::unique_ptr<swift::SwiftObjectFileFormat> obj_file_format;
@@ -185,7 +230,6 @@ LLDBMemoryReader::resolvePointerAsSymbol(swift::remote::RemoteAddress address) {
   if (!target.GetSwiftUseReflectionSymbols())
     return {};
 
-  auto &triple = m_process.GetTarget().GetArchitecture().GetTriple();
   std::optional<Address> maybeAddr = remoteAddressToLLDBAddress(address);
   // This is not an assert, but should never happen.
   if (!maybeAddr)
@@ -202,12 +246,12 @@ LLDBMemoryReader::resolvePointerAsSymbol(swift::remote::RemoteAddress address) {
   }
 
   if (auto *symbol = addr.CalculateSymbolContextSymbol()) {
-    // Require `addr` to point to the beginning of the symbol since the
-    // COFF export table is sparse and we can inadvertently misattribute
-    // private symbols to the preceding public symbol.
+    // Require `addr` to point to the beginning of the symbol. Symbol tables
+    // can be sparse (COFF export tables, images without local symbols such
+    // as those in the dyld shared cache), so a symbol's extent may cover
+    // private descriptors that must not be attributed to it.
     // See https://github.com/swiftlang/llvm-project/issues/12891
-    if (triple.isOSWindows() &&
-        addr.GetFileAddress() != symbol->GetAddressRef().GetFileAddress())
+    if (addr.GetFileAddress() != symbol->GetAddressRef().GetFileAddress())
       return {};
     auto mangledName = symbol->GetMangled().GetMangledName().GetStringRef();
     // MemoryReader requires this to be a Swift symbol. LLDB can also be
@@ -468,8 +512,8 @@ LLDBMemoryReader::resolveIndirectAddressAtOffset(
   const bool force_live_memory = true;
   bool did_read_live_memory = false;
 
-  // Relative offsets are always 4 bytes long, regardless of target.
-  uint32_t live_offset = 0;
+  // Relative offsets are always signed 32-bit values, regardless of target.
+  int32_t live_offset = 0;
   size_t size = sizeof(live_offset);
   if (size !=
       target.ReadMemory(lldb_addr, &live_offset, size, error, force_live_memory,
@@ -491,7 +535,7 @@ LLDBMemoryReader::resolveIndirectAddressAtOffset(
   // Some Swift metadata encodes the directness directly into the offset,
   // in that case clear the directness bit.
   if (directnessEncodedInOffset)
-    live_offset &= ~1u;
+    live_offset &= ~1;
 
   // Now, get the live address counterpart of the lldb address this function
   // started with, and add the live offset we just read to it.
@@ -976,11 +1020,8 @@ LLDBMemoryReader::resolveRemoteAddressFromSymbolObjectFile(
     return {};
   }
 
-  if (!resolved.GetSection()
-           ->GetParent()
-           ->GetName()
-           .GetStringRef()
-           .contains_insensitive("DWARF")) {
+  if (!resolved.GetSection()->GetParent()->GetName().contains_insensitive(
+          "DWARF")) {
     auto *main_object_file = module->GetObjectFile();
     resolved = Address(file_address, main_object_file->GetSectionList());
   }

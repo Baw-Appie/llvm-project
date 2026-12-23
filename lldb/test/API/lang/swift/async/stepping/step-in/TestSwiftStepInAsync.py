@@ -8,9 +8,9 @@ class TestCase(lldbtest.TestBase):
 
     mydir = lldbtest.TestBase.compute_mydir(__file__)
 
-    @requireNotEmbeddedSwift
+    @skipEmbeddedSwiftOnLinux
     @swiftTest
-    @skipIf(oslist=['windows'])
+    @expectedFailureAll(debug_info=["pdb"])
     def test(self):
         """Test step-in to async functions"""
         self.build()

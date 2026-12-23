@@ -15,7 +15,6 @@
 #include "lldb/Target/StackFrame.h"
 #include "lldb/Target/Target.h"
 #include "lldb/Target/Thread.h"
-#include "lldb/Utility/ConstString.h"
 #include "lldb/Utility/RegularExpression.h"
 
 using namespace lldb;
@@ -173,9 +172,9 @@ bool lldb_private::formatters::FormatBoundsSafetyAttrPointer(
     ValueObject &valobj, Stream &stream, const TypeSummaryOptions &) {
   // These types are named using the pattern:
   //   __bounds_safety::attribute_name::attribute_expression
-  llvm::StringRef type_name = valobj.GetTypeName().GetStringRef();
+  std::string type_name = valobj.GetTypeName();
   llvm::SmallVector<llvm::StringRef, 3> splits;
-  type_name.split(splits, "::");
+  llvm::StringRef(type_name).split(splits, "::");
 
   if (splits.size() != 3 || splits.front() != "__bounds_safety")
     return false;
@@ -201,14 +200,13 @@ bool lldb_private::formatters::FormatBoundsSafetyDynamicRangeAttrPointer(
     ValueObject &valobj, Stream &stream, const TypeSummaryOptions &) {
   // These types are named using the pattern:
   //   __bounds_safety::dynamic_range::start_expr::end_expr
-  llvm::StringRef type_name = valobj.GetTypeName().GetStringRef();
+  std::string type_name = valobj.GetTypeName();
   llvm::SmallVector<llvm::StringRef, 4> splits;
-  type_name.split(splits, "::");
+  llvm::StringRef(type_name).split(splits, "::");
 
   if (splits.size() != 4 || splits[0] != "__bounds_safety" ||
       splits[1] != "dynamic_range") {
-    auto str = type_name.str();
-    stream.Printf("%s", str.c_str());
+    stream.Printf("%s", type_name.c_str());
     return true;
   }
 
@@ -403,15 +401,15 @@ void lldb_private::formatters::AddFilter(
 }
 
 std::optional<size_t>
-lldb_private::formatters::ExtractIndexFromString(const char *item_name) {
-  if (!item_name || !*item_name)
+lldb_private::formatters::ExtractIndexFromString(llvm::StringRef item_name) {
+  if (item_name.empty())
     return std::nullopt;
-  if (*item_name != '[')
+  if (item_name.front() != '[' || item_name.back() != ']')
     return std::nullopt;
-  item_name++;
-  char *endptr = nullptr;
-  unsigned long int idx = ::strtoul(item_name, &endptr, 0);
-  if ((idx == 0 && endptr == item_name) || idx == ULONG_MAX)
+  item_name = item_name.drop_front().ltrim();
+
+  unsigned long long idx = 0;
+  if (llvm::consumeUnsignedInteger(item_name, /*Radix=*/0, idx))
     return std::nullopt;
   return idx;
 }

@@ -35,8 +35,8 @@ class TestSwiftDWARFImporterObjC(lldbtest.TestBase):
         shutil.rmtree(include)
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         self.runCmd("settings set symbols.use-swift-dwarfimporter true")
 
@@ -62,8 +62,8 @@ class TestSwiftDWARFImporterObjC(lldbtest.TestBase):
         #self.expect("target var -O proto", substrs=["<ProtoImpl"])
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test_expr(self):
         self.runCmd("settings set symbols.use-swift-dwarfimporter true")
 
@@ -84,8 +84,8 @@ class TestSwiftDWARFImporterObjC(lldbtest.TestBase):
 
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test_eager_member_completion(self):
         """
         ClangImporter deserializes members lazily. However, for

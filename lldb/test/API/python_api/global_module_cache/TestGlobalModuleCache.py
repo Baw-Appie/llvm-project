@@ -43,7 +43,6 @@ class GlobalModuleCacheTestCase(TestBase):
 
     # The rerun tests indicate rerunning on Windows doesn't really work, so
     # this one won't either.
-    @skipIfWindows
     # On Arm and AArch64 Linux, this test attempts to pop a thread plan when
     # we only have the base plan remaining. Skip it until we can figure out
     # the bug this is exposing (https://github.com/llvm/llvm-project/issues/76057).
@@ -87,7 +86,7 @@ class GlobalModuleCacheTestCase(TestBase):
         self.copy_to_main(one_print_path, main_c_path)
         self.build(dictionary={"C_SOURCES": main_c_path, "EXE": "a.out"})
 
-        (target, process, thread, bkpt) = lldbutil.run_to_source_breakpoint(
+        target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
             self, "// break here", main_filespec
         )
 

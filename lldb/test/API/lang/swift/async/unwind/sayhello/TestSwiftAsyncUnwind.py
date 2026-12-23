@@ -12,9 +12,9 @@ class TestSwiftAsyncUnwind(lldbtest.TestBase):
 
     mydir = lldbtest.TestBase.compute_mydir(__file__)
 
-    @requireNotEmbeddedSwift
     @swiftTest
-    @skipIf(oslist=['windows',])
+    @skipEmbeddedSwiftOnLinux
+    @expectedFailureAll(debug_info=["pdb"])
     def test(self):
         """Test async unwind"""
         self.build()

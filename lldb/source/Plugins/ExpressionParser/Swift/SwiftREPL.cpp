@@ -202,6 +202,11 @@ lldb::REPLSP SwiftREPL::CreateInstanceFromDebugger(Status &err,
     launch_info.SetExecutableFile(exe_module_sp->GetPlatformFileSpec(), true);
   }
 
+#ifdef _WIN32
+  // A pseudo console can deliver a line's end after the stop; pipes do not.
+  launch_info.GetFlags().Set(eLaunchFlagUsePipes);
+#endif
+
   debugger.SetAsyncExecution(false);
   err = target_sp->Launch(launch_info, nullptr);
   debugger.SetAsyncExecution(true);
@@ -446,12 +451,12 @@ lldb::offset_t SwiftREPL::GetDesiredIndentation(const StringList &lines,
 lldb::LanguageType SwiftREPL::GetLanguage() { return eLanguageTypeSwift; }
 
 bool isThrownError(ValueObjectSP valobj_sp) {
-  ConstString name = valobj_sp->GetName();
-  size_t length = name.GetLength();
+  llvm::StringRef name = valobj_sp->GetName();
+  size_t length = name.size();
   if (length < 3)
     return false;
 
-  const char *name_cstr = name.AsCString(nullptr);
+  const char *name_cstr = name.data();
   if (name_cstr[0] != '$')
     return false;
   if (name_cstr[1] != 'E')
@@ -475,7 +480,7 @@ bool SwiftREPL::PrintOneVariable(Debugger &debugger,
     if (lldb::ValueObjectSP valobj_sp = var->GetValueObject()) {
       Flags valobj_type_flags(valobj_sp->GetCompilerType().GetTypeInfo());
       const bool is_swift(valobj_type_flags.AllSet(eTypeIsSwift));
-      if ((var->GetName().AsCString("anonymous")[0] != '$') && is_swift) {
+      if (!var->GetName().starts_with("$") && is_swift) {
         is_computed = llvm::cast<SwiftExpressionVariable>(var)->GetIsComputed();
       } else {
         return false;
@@ -513,20 +518,26 @@ bool SwiftREPL::PrintOneVariable(Debugger &debugger,
     options.SetRevealEmptyAggregates(false);
     options.SetHidePointerValue(true);
     options.SetVariableFormatDisplayLanguage(lldb::eLanguageTypeSwift);
-    options.SetDeclPrintingHelper([&](ConstString type_name,
-                                      ConstString var_name,
+    options.SetDeclPrintingHelper([&](llvm::StringRef type_name,
+                                      llvm::StringRef var_name,
                                       const DumpValueObjectOptions &options,
                                       Stream &stream) -> bool {
-      if (!type_name || !var_name)
+      if (type_name.empty() || var_name.empty())
         return false;
 
+      std::string type_name_str(type_name);
       // Try to get the SwiftASTContext representation of the type. It
       // will hide Objective-C implemention details that are not
       // publicly declared in the SDK.
       if (valobj_sp) {
         auto static_valobj_sp = valobj_sp->GetStaticValue();
+        // ExpressionVariable::GetValueObject() hands out the dynamic value
+        // when one is available, and GetDynamicValue() yields nothing for an
+        // object that is already dynamic.
         auto dynamic_valobj_sp =
-            valobj_sp->GetDynamicValue(lldb::eDynamicCanRunTarget);
+            valobj_sp->IsDynamic()
+                ? valobj_sp
+                : valobj_sp->GetDynamicValue(lldb::eDynamicCanRunTarget);
         if (static_valobj_sp && dynamic_valobj_sp) {
           CompilerType static_type = static_valobj_sp->GetCompilerType();
           CompilerType dynamic_type = dynamic_valobj_sp->GetCompilerType();
@@ -534,16 +545,16 @@ bool SwiftREPL::PrintOneVariable(Debugger &debugger,
               dynamic_type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwift>();
           if (ts &&
               ts->IsImportedType(dynamic_type.GetOpaqueQualType(), nullptr))
-            type_name = static_type.GetDisplayTypeName();
+            type_name_str = static_type.GetDisplayTypeName();
         }
       }
-      std::string type_name_str(type_name ? type_name.GetCString() : "");
       for (auto iter = type_name_str.find(" *"); iter != std::string::npos;
            iter = type_name_str.find(" *")) {
         type_name_str.erase(iter, 2);
       }
       if (!type_name_str.empty()) {
-        stream.Printf("%s: %s =", var_name.GetCString(), type_name_str.c_str());
+        stream.Printf("%s: %s =", var_name.str().c_str(),
+                      type_name_str.c_str());
         return true;
       }
 

@@ -24,8 +24,8 @@ class TestSwiftObjCMainConflictingDylibsFailingImport(TestBase):
     @requireNotEmbeddedSwift
     # Don't run ClangImporter tests if Clangimporter is disabled.
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         # To ensure we hit the rebuild problem remove the cache to avoid caching.
         mod_cache = self.getBuildArtifact("my-clang-modules-cache")

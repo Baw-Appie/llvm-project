@@ -21,12 +21,12 @@
 #include "Plugins/ExpressionParser/Swift/SwiftUserExpression.h"
 #include "Plugins/Language/Swift/LogChannelSwift.h"
 #include "Plugins/LanguageRuntime/Swift/SwiftLanguageRuntime.h"
-#include "Plugins/SymbolFile/DWARF/DWARFASTParserSwift.h"
-#include "Plugins/SymbolFile/NativePDB/PdbAstBuilderSwift.h"
 #include "Plugins/TypeSystem/Clang/TypeSystemClang.h"
+#include "Plugins/TypeSystem/Swift/DWARFASTParserSwift.h"
 #include "TypeSystemSwiftTypeRef.h"
 #include "lldb/Core/Debugger.h"
 #include "lldb/Core/DumpDataExtractor.h"
+#include "lldb/Core/ModuleList.h"
 #include "lldb/Host/StreamFile.h"
 #include "lldb/Interpreter/CommandReturnObject.h"
 #include "lldb/Symbol/CompileUnit.h"
@@ -291,9 +291,9 @@ std::string TypeSystemSwiftTypeRef::AdjustTypeForOriginallyDefinedInModule(
     // Look for the imported declarations that indicate the type has moved
     // modules.
     std::vector<ImportedDeclaration> decls;
-    module_list.FindImportedDeclarations(GetModule(),
-                                         compiler_type.GetMangledTypeName(),
-                                         decls, /*find_one=*/true);
+    module_list.FindImportedDeclarations(
+        GetModule(), ConstString(compiler_type.GetMangledTypeName()), decls,
+        /*find_one=*/true);
     // If there are none there's nothing to do.
     if (decls.empty())
       return true;
@@ -499,6 +499,44 @@ TypeSP TypeSystemSwiftTypeRefForExpressions::LookupClangType(
   return result;
 }
 
+/// Look up the Swift type with mangled name \p mangled_name in module \p M.
+static TypeSP FindTypeByMangledName(Module &M, ConstString mangled_name) {
+  TypeQuery query({{CompilerContextKind::AnyType, mangled_name}},
+                  TypeQueryOptions::e_find_one |
+                      TypeQueryOptions::e_search_by_mangled_name);
+  query.SetLanguages(TypeSystemSwift::GetSupportedLanguagesForTypes());
+  TypeResults results;
+  M.FindTypes(query, results);
+  return results.GetFirstType();
+}
+
+TypeSP TypeSystemSwiftTypeRef::LookupSwiftType(ConstString mangled_name) {
+  if (Module *m = GetModule())
+    return FindTypeByMangledName(*m, mangled_name);
+  return {};
+}
+
+TypeSP TypeSystemSwiftTypeRefForExpressions::LookupSwiftType(
+    ConstString mangled_name) {
+  TypeSP result;
+  if (TargetSP target_sp = GetTargetWP().lock())
+    target_sp->GetImages().ForEach([&](const ModuleSP &m) {
+      result = FindTypeByMangledName(*m, mangled_name);
+      return result ? IterationAction::Stop : IterationAction::Continue;
+    });
+  return result;
+}
+
+bool TypeSystemSwiftTypeRef::IsForeignReferenceType(ConstString mangled_name) {
+  bool is_frt = false;
+  if (m_foreign_reference_type_map.Lookup(mangled_name.GetCString(), is_frt))
+    return is_frt;
+  if (TypeSP type_sp = LookupSwiftType(mangled_name))
+    is_frt = TypePayloadSwift(type_sp->GetPayload()).IsForeignReferenceType();
+  m_foreign_reference_type_map.Insert(mangled_name.GetCString(), is_frt);
+  return is_frt;
+}
+
 /// Find a Clang type by name in module \p M.
 CompilerType TypeSystemSwiftTypeRef::LookupClangForwardType(
     StringRef name, llvm::ArrayRef<CompilerContext> decl_context,
@@ -560,10 +598,8 @@ NodePointer TypeSystemSwiftTypeRef::CreateBoundGenericStruct(
   return outer_type;
 }
 
-CompilerType
-TypeSystemSwiftTypeRef::CreateClangStructType(llvm::StringRef name) {
-  auto flavor = SwiftLanguageRuntime::GetManglingFlavor(name);
-
+CompilerType TypeSystemSwiftTypeRef::CreateClangStructType(
+    llvm::StringRef name, swift::Mangle::ManglingFlavor flavor) {
   using namespace swift::Demangle;
   Demangler dem;
   NodePointer module = dem.createNodeWithAllocatedText(
@@ -652,18 +688,19 @@ TypeSystemSwiftTypeRef::GetClangTypeNode(CompilerType clang_type,
   }
   if (clang_type.IsAnonymousType())
     return nullptr;
-  llvm::StringRef clang_name = clang_type.GetTypeName().GetStringRef();
+  std::string clang_name = clang_type.GetTypeName();
   MappedTypeName mapped = GetMappedTypeName(clang_name);
   bool should_substitute = !mapped.module_name.empty();
   if (should_substitute && !mapped.isReachableIn(flavor)) {
     // Mirror what the compiler does with a substitution it cannot resolve:
     // VisitTypedefType() in ClangImporter/ImportType.cpp falls back to
     // Visit(type->desugar()), i.e. it imports the typedef's underlying type.
-    LLDB_LOGV(GetLog(LLDBLog::Types),
-              "[GetClangTypeNode] mapped clang type {0} substitutes into {1}, "
-              "which this mangling flavor has no overlay for; importing the "
-              "underlying type",
-              clang_name, mapped.module_name);
+    LLDB_LOG_VERBOSE(
+        GetLog(LLDBLog::Types),
+        "[GetClangTypeNode] mapped clang type {0} substitutes into {1}, "
+        "which this mangling flavor has no overlay for; importing the "
+        "underlying type",
+        clang_name, mapped.module_name);
     should_substitute = false;
     if (CompilerType desugared = clang_type.GetTypedefedType())
       if (NodePointer node = GetClangTypeNode(desugared, dem, flavor))
@@ -768,6 +805,15 @@ TypeSystemSwiftTypeRef::GetClangTypeNode(CompilerType clang_type,
   NodePointer nominal = dem.createNode(kind);
   nominal->addChild(module, dem);
   nominal->addChild(identifier, dem);
+  // Like an Objective-C object, a foreign reference type is a first-class
+  // entity, not a pointer.
+  if (pointee && kind == Node::Kind::Structure &&
+      module_name == swift::MANGLING_MODULE_OBJC) {
+    auto mangling = GetMangledName(dem, nominal, flavor);
+    if (mangling.isSuccess() &&
+        IsForeignReferenceType(ConstString(mangling.result())))
+      return nominal;
+  }
   return pointee ? GetPointerTo(dem, nominal) : nominal;
 }
 
@@ -776,10 +822,20 @@ TypeSystemSwiftTypeRef::IsBuiltinType(CompilerType type) {
   assert(type.GetTypeSystem().isa_and_nonnull<TypeSystemSwift>() &&
          "Unexpected type system!");
   Demangler dem;
-  auto *node = GetDemangledType(dem, type.GetMangledTypeName());
+  auto *node = GetDemangledType(
+      dem, ConstString(type.GetMangledTypeName()).GetStringRef());
   if (!node)
     return false;
   return node->getKind() == Node::Kind::BuiltinTypeName;
+}
+
+bool TypeSystemSwiftTypeRef::IsBridgeObject(CompilerType type) {
+  assert(type.GetTypeSystem().isa_and_nonnull<TypeSystemSwift>() &&
+         "Unexpected type system!");
+  Demangler dem;
+  auto *node = GetDemangledType(dem, type.GetMangledTypeName());
+  return node && node->getKind() == Node::Kind::BuiltinTypeName &&
+         node->getText() == swift::BUILTIN_TYPE_NAME_BRIDGEOBJECT;
 }
 
 std::optional<std::pair<NodePointer, NodePointer>>
@@ -889,16 +945,10 @@ static bool BuildDeclContext(swift::Demangle::NodePointer node,
     auto *first = node->getChild(0);
     if (!first)
       return false;
-    if (first->getKind() == Node::Kind::Module) {
-      assert(first->hasText() && "Module node should have text!");
-      context.push_back(
-          {CompilerContextKind::Module, ConstString(first->getText())});
-    } else {
-      // If the node's kind is not a module, this is probably a nested type, so
-      // build the decl context for the parent type first.
-      if (!BuildDeclContext(first, context))
-        return false;
-    }
+    // If the node's kind is not a module, this is probably a nested type, so
+    // build the decl context for the parent type first.
+    if (!BuildDeclContext(first, context))
+      return false;
 
     auto *second = node->getChild(1);
     if (!second)
@@ -913,6 +963,15 @@ static bool BuildDeclContext(swift::Demangle::NodePointer node,
     // If the second child is not an identifier, it could be a private decl
     // name or a local decl name.
     return BuildDeclContext(second, context);
+  }
+  case Node::Kind::Module: {
+    if (!node->hasText()) {
+      assert(false && "Module should have text!");
+      return false;
+    }
+    context.push_back(
+        {CompilerContextKind::Module, ConstString(node->getText())});
+    return true;
   }
   case Node::Kind::BoundGenericClass:
   case Node::Kind::BoundGenericEnum:
@@ -934,14 +993,7 @@ static bool BuildDeclContext(swift::Demangle::NodePointer node,
     auto *first = node->getChild(0);
     auto *second = node->getChild(1);
 
-    if (first->getKind() == Node::Kind::Module) {
-      if (!first->hasText()) {
-        assert(false && "Module should have text!");
-        return false;
-      }
-      context.push_back(
-          {CompilerContextKind::Module, ConstString(first->getText())});
-    } else if (!BuildDeclContext(first, context))
+    if (!BuildDeclContext(first, context))
       return false;
 
     if (second->getKind() == Node::Kind::Identifier) {
@@ -955,6 +1007,15 @@ static bool BuildDeclContext(swift::Demangle::NodePointer node,
       return false;
 
     return true;
+  }
+  case Node::Kind::ExplicitClosure:
+  case Node::Kind::ImplicitClosure: {
+    // The debug info doesn't use a closure as the scope of the types declared
+    // inside it; it nests them under the closure's enclosing context. Skip the
+    // closure when building the decl context.
+    if (!node->hasChildren())
+      return false;
+    return BuildDeclContext(node->getFirstChild(), context);
   }
   case Node::Kind::LocalDeclName: {
     std::optional<llvm::StringRef> identifier =
@@ -1002,7 +1063,9 @@ BuildDeclContext(llvm::StringRef mangled_name,
                  swift::Demangle::Demangler &dem) {
   std::vector<CompilerContext> context;
   auto *node = GetDemangledType(dem, mangled_name);
-  
+  if (!node)
+    return {};
+
   /// Builtin names belong to the builtin module, and are stored only with their
   /// mangled name.
   if (node->getKind() == Node::Kind::BuiltinTypeName) {
@@ -1018,8 +1081,9 @@ BuildDeclContext(llvm::StringRef mangled_name,
   return {};
 }
 
-/// Detect the AnyObject type alias.
-static bool IsAnyObjectTypeAlias(swift::Demangle::NodePointer node) {
+/// Detect the standard library type alias \p name.
+static bool IsStdlibTypeAlias(swift::Demangle::NodePointer node,
+                              llvm::StringRef name) {
   using namespace swift::Demangle;
   if (!node || node->getKind() != Node::Kind::TypeAlias)
     return false;
@@ -1029,9 +1093,14 @@ static bool IsAnyObjectTypeAlias(swift::Demangle::NodePointer node) {
   if (!module || !module->hasText() || module->getText() != swift::STDLIB_NAME)
     return false;
   NodePointer ident = node->getChild(1);
-  if (!ident || !ident->hasText() || ident->getText() != "AnyObject")
+  if (!ident || !ident->hasText() || ident->getText() != name)
     return false;
   return true;
+}
+
+/// Detect the AnyObject type alias.
+static bool IsAnyObjectTypeAlias(swift::Demangle::NodePointer node) {
+  return IsStdlibTypeAlias(node, "AnyObject");
 }
 
 /// Build a demangle tree for the builtin AnyObject type.
@@ -1079,7 +1148,7 @@ IsClangImportedType(NodePointer node,
   }
 }
 
-std::pair<swift::Demangle::NodePointer, CompilerType>
+TypeSystemSwiftTypeRef::ResolvedTypeAlias
 TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
                                          swift::Demangle::NodePointer node,
                                          swift::Mangle::ManglingFlavor flavor,
@@ -1088,6 +1157,11 @@ TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
   // the builtin AnyObject type.
   if (IsAnyObjectTypeAlias(node))
     return {GetBuiltinAnyObjectNode(dem), {}};
+
+  // Hardcode that Swift.Void is the empty tuple, because the standard library's
+  // debug info isn't always available to resolve it from.
+  if (IsStdlibTypeAlias(node, "Void"))
+    return {dem.createNode(swift::Demangle::Node::Kind::Tuple), {}};
 
   using namespace swift::Demangle;
   // Try to look this up as a Swift type alias. For each *Swift*
@@ -1141,7 +1215,10 @@ TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
         auto ty =
             runtime->ResolveTypeAlias(GetTypeFromMangledTypename(mangled));
         if (ty)
-          return {GetDemangledType(dem, ty->GetMangledTypeName()), {}};
+          return {
+              GetDemangledType(
+                  dem, ConstString(ty->GetMangledTypeName()).GetStringRef()),
+              {}};
         LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), ty.takeError(),
                         "Could not resolve type alias {0}: {1}",
                         mangled.AsCString(nullptr));
@@ -1166,8 +1243,9 @@ TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
     auto resolved = DWARFASTParserSwift::ResolveTypeAlias(
         GetTypeFromMangledTypename(mangled));
     if (resolved.second) {
-      NodePointer n =
-          GetDemangledType(dem, resolved.second.GetMangledTypeName());
+      NodePointer n = GetDemangledType(
+          dem,
+          ConstString(resolved.second.GetMangledTypeName()).GetStringRef());
       return {n, {}};
     }
   }
@@ -1193,7 +1271,7 @@ TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
 
   // DWARFASTParserSwift stashes the desugared mangled name of a
   // type alias into the Type's name field.
-  ConstString desugared_name = type->GetName();
+  ConstString desugared_name(type->GetName());
   if (!isMangledName(desugared_name.GetStringRef())) {
     // The name is not mangled, this might be a Clang typedef, try
     // to look it up as a clang type.
@@ -1204,7 +1282,7 @@ TypeSystemSwiftTypeRef::ResolveTypeAlias(swift::Demangle::Demangler &dem,
     if (!clang_type)
       LLDB_LOGF(GetLog(LLDBLog::Types), "Could not find a clang type for %s.",
                 mangled.AsCString(""));
-    return {{}, clang_type};
+    return {{}, clang_type, TypePayloadSwift(type->GetPayload()).IsCFType()};
   }
   NodePointer n = GetDemangledType(dem, desugared_name.GetStringRef());
   if (!n) {
@@ -1349,8 +1427,8 @@ CompilerType TypeSystemSwiftTypeRef::ApplySubstitutions(
     if (index >= subs[depth].size())
       return node;
     CompilerType sub = subs[depth][index];
-    return swift_demangle::GetDemangledTypeMangling(dem,
-                                                    sub.GetMangledTypeName());
+    return swift_demangle::GetDemangledTypeMangling(
+        dem, ConstString(sub.GetMangledTypeName()).GetStringRef());
   });
 
   NodePointer type_node = dem.createNode(Node::Kind::Type);
@@ -1695,34 +1773,39 @@ TypeSystemSwiftTypeRef::DesugarNode(swift::Demangle::Demangler &dem,
       dem, node, [&](NodePointer node) { return Desugar(dem, node); });
 }
 
-swift::Demangle::NodePointer
-TypeSystemSwiftTypeRef::Canonicalize(swift::Demangle::Demangler &dem,
-                                     swift::Demangle::NodePointer node,
-                                     swift::Mangle::ManglingFlavor flavor) {
+swift::Demangle::NodePointer TypeSystemSwiftTypeRef::Canonicalize(
+    swift::Demangle::Demangler &dem, swift::Demangle::NodePointer node,
+    swift::Mangle::ManglingFlavor flavor, bool preserve_clang_type_aliases) {
   assert(node);
   node = Desugar(dem, node);
   auto kind = node->getKind();
   switch (kind) {
   case Node::Kind::BoundGenericTypeAlias:
   case Node::Kind::TypeAlias: {
+    if (preserve_clang_type_aliases) {
+      llvm::SmallVector<CompilerContext, 2> decl_context;
+      bool ignore_modules = false;
+      if (IsClangImportedType(node, decl_context, ignore_modules))
+        return node;
+    }
     // Safeguard against cyclic aliases.
     for (unsigned alias_depth = 0; alias_depth < 64; ++alias_depth) {
-      auto node_clangtype = ResolveTypeAlias(dem, node, flavor);
-      if (CompilerType clang_type = node_clangtype.second) {
+      auto resolved = ResolveTypeAlias(dem, node, flavor);
+      if (CompilerType clang_type = resolved.clang_type) {
         if (auto result = GetClangTypeNode(clang_type, dem, flavor))
           return result;
         // Failed to convert that clang type into a demangle node.
         return node;
       }
-      if (!node_clangtype.first)
+      if (!resolved.swift_type)
         return node;
-      if (node_clangtype.first == node)
+      if (resolved.swift_type == node)
         return node;
-      node = node_clangtype.first;
+      node = resolved.swift_type;
       if (node->getKind() != Node::Kind::BoundGenericTypeAlias &&
           node->getKind() != Node::Kind::TypeAlias)
         // Resolve any type aliases in the resolved type.
-        return GetCanonicalNode(dem, node, flavor);
+        return GetCanonicalNode(dem, node, flavor, preserve_clang_type_aliases);
       // This type alias resolved to another type alias.
     }
     // Hit the safeguard limit.
@@ -1734,26 +1817,51 @@ TypeSystemSwiftTypeRef::Canonicalize(swift::Demangle::Demangler &dem,
   return node;
 }
 
-CompilerType TypeSystemSwiftTypeRef::Canonicalize(CompilerType type) {
+CompilerType
+TypeSystemSwiftTypeRef::Canonicalize(CompilerType type,
+                                     bool preserve_clang_type_aliases) {
   using namespace swift::Demangle;
   auto mangled_name = type.GetMangledTypeName();
-  if (!mangled_name)
+  if (mangled_name.empty())
     return {};
   Demangler dem;
-  NodePointer node = GetDemangledType(dem, mangled_name.GetStringRef());
+  NodePointer node = GetDemangledType(dem, mangled_name);
   if (!node)
     return {};
   auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
-  NodePointer canonical = GetCanonicalNode(dem, node, flavor);
+  NodePointer canonical =
+      GetCanonicalNode(dem, node, flavor, preserve_clang_type_aliases);
   NodePointer type_node = dem.createNode(Node::Kind::Type);
   type_node->addChild(canonical, dem);
   return RemangleAsType(dem, type_node, flavor);
 }
 
-swift::Demangle::NodePointer
-TypeSystemSwiftTypeRef::GetCanonicalNode(swift::Demangle::Demangler &dem,
-                                         swift::Demangle::NodePointer node,
-                                         swift::Mangle::ManglingFlavor flavor) {
+CompilerType
+TypeSystemSwiftTypeRef::CanonicalizeForTypeRefBuilder(CompilerType type) {
+  using namespace swift::Demangle;
+  auto mangled_name = type.GetMangledTypeName();
+  if (mangled_name.empty())
+    return {};
+  Demangler dem;
+  NodePointer node = GetDemangledType(dem, mangled_name);
+  if (!node)
+    return {};
+  auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
+  NodePointer canonical =
+      GetCanonicalNode(dem, node, flavor, /*preserve_clang_type_aliases=*/true);
+  // Marker protocols have no runtime representation, so a field is laid out
+  // as if its type didn't name them.
+  NodePointer type_node = dem.createNode(Node::Kind::Type);
+  type_node->addChild(
+      RemoveMarkerProtocols(dem, canonical, flavor,
+                            /*collapse_superclass_existentials=*/true),
+      dem);
+  return RemangleAsType(dem, type_node, flavor);
+}
+
+swift::Demangle::NodePointer TypeSystemSwiftTypeRef::GetCanonicalNode(
+    swift::Demangle::Demangler &dem, swift::Demangle::NodePointer node,
+    swift::Mangle::ManglingFlavor flavor, bool preserve_clang_type_aliases) {
   if (!node)
     return nullptr;
   // This is a pre-order traversal, which is necessary to resolve
@@ -1763,12 +1871,13 @@ TypeSystemSwiftTypeRef::GetCanonicalNode(swift::Demangle::Demangler &dem,
   // SomeAlias<WhatSomeOtherAliasResolvesTo> because it tries to
   // preserve all sugar.
   using namespace swift::Demangle;
-  node = Canonicalize(dem, node, flavor);
+  node = Canonicalize(dem, node, flavor, preserve_clang_type_aliases);
 
   llvm::SmallVector<NodePointer, 2> children;
   bool changed = false;
   for (NodePointer child : *node) {
-    NodePointer transformed_child = GetCanonicalNode(dem, child, flavor);
+    NodePointer transformed_child =
+        GetCanonicalNode(dem, child, flavor, preserve_clang_type_aliases);
     changed |= (child != transformed_child);
     children.push_back(transformed_child);
   }
@@ -1919,6 +2028,47 @@ static bool IsImportedType(swift::Demangle::NodePointer node) {
     return true;
   if (node->hasChildren())
     return IsImportedType(node->getFirstChild());
+  return false;
+}
+
+bool TypeSystemSwiftTypeRef::IsForeignReferenceType(
+    opaque_compiler_type_t type) {
+  using namespace swift::Demangle;
+  Demangler dem;
+  NodePointer node = GetDemangledType(dem, AsMangledName(type));
+  if (!node)
+    return false;
+  if (node->getKind() == Node::Kind::TypeAlias ||
+      node->getKind() == Node::Kind::BoundGenericTypeAlias) {
+    CompilerType canonical = GetCanonicalType(type);
+    // An alias that can't be resolved stays an alias.
+    if (!canonical || canonical.GetOpaqueQualType() == type)
+      return false;
+    return IsForeignReferenceType(canonical.GetOpaqueQualType());
+  }
+  // Foreign reference types are imported as structs, so other types aren't
+  // worth the debug info lookup.
+  if (node->getKind() != Node::Kind::Structure || !::IsImportedType(node))
+    return false;
+  return IsForeignReferenceType(ConstString(GetMangledTypeName(type)));
+}
+
+bool TypeSystemSwiftTypeRef::IsCFType(opaque_compiler_type_t type) {
+  using namespace swift::Demangle;
+  Demangler dem;
+  const char *mangled_name = AsMangledName(type);
+  NodePointer node = GetDemangledType(dem, mangled_name);
+  auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
+  // CF types are mangled as type aliases, which may be the target of
+  // further aliases. Safeguard against cyclic aliases.
+  for (unsigned alias_depth = 0; alias_depth < 64; ++alias_depth) {
+    if (!node || node->getKind() != Node::Kind::TypeAlias)
+      return false;
+    auto resolved = ResolveTypeAlias(dem, node, flavor);
+    if (resolved.is_cf_type)
+      return true;
+    node = resolved.swift_type;
+  }
   return false;
 }
 
@@ -2342,6 +2492,13 @@ uint32_t TypeSystemSwiftTypeRef::CollectTypeInfo(
     auto clang_type =
         LookupClangForwardType(mangling.result(), decl_context, ignore_modules);
     collect_clang_type(clang_type.GetCanonicalType());
+    // Like an imported Objective-C class, a foreign reference type is a
+    // pointer to the Clang object.
+    if (IsForeignReferenceType(ConstString(mangling.result()))) {
+      swift_flags &= ~eTypeIsStructUnion;
+      swift_flags |= eTypeIsClass | eTypeHasChildren | eTypeHasValue |
+                     eTypeInstanceIsPointer;
+    }
     return swift_flags;
   }
     case Node::Kind::BoundGenericClass:
@@ -2384,17 +2541,17 @@ uint32_t TypeSystemSwiftTypeRef::CollectTypeInfo(
     case Node::Kind::TypeAlias: {
       // Bug-for-bug compatibility.
       // swift_flags |= eTypeIsTypedef;
-      auto node_clangtype = ResolveTypeAlias(dem, node, flavor);
-      if (CompilerType clang_type = node_clangtype.second) {
+      auto resolved = ResolveTypeAlias(dem, node, flavor);
+      if (CompilerType clang_type = resolved.clang_type) {
         collect_clang_type(clang_type);
         return swift_flags;
       }
-      if (!node_clangtype.first) {
+      if (!resolved.swift_type) {
         // If this is a typealias defined in the expression evaluator,
         // then we don't have debug info to resolve it from.
         unresolved_typealias = true;
       }
-      swift_flags |= CollectTypeInfo(dem, node_clangtype.first, flavor,
+      swift_flags |= CollectTypeInfo(dem, resolved.swift_type, flavor,
                                      unresolved_typealias);
       return swift_flags;
     }
@@ -2405,6 +2562,11 @@ uint32_t TypeSystemSwiftTypeRef::CollectTypeInfo(
     case Node::Kind::SILPackIndirect:
       swift_flags |= eTypeIsPack;
       return swift_flags;
+
+    case Node::Kind::BuiltinBorrow:
+      swift_flags |= eTypeIsBuiltIn | eTypeHasChildren;
+      break;
+  
     default:
       break;
     }
@@ -2512,6 +2674,8 @@ void TypeSystemSwiftTypeRefForExpressions::ModulesDidLoad(
     ModuleList &module_list) {
   ++m_generation;
   m_clang_type_cache.Clear();
+  m_foreign_reference_type_map.Clear();
+  m_debug_info_payload_map.Clear();
   NotifyAllTypeSystems([&](TypeSystemSP ts_sp) {
     if (auto swift_ast_ctx =
             llvm::dyn_cast_or_null<SwiftASTContextForExpressions>(ts_sp.get()))
@@ -2572,6 +2736,50 @@ const char *TypeSystemSwiftTypeRef::DeriveKeyFor(const SymbolContext &sc) {
     return ConstString(sc.module_sp->GetArchitecture().GetTriple().str()).AsCString(nullptr);
 
   return nullptr;
+}
+
+bool TypeSystemSwiftTypeRef::IsSwiftCxxInteropEnabled() {
+  switch (m_is_swift_cxx_interop_enabled) {
+  case eLazyBoolYes:
+    return true;
+  case eLazyBoolNo:
+    return false;
+  case eLazyBoolCalculate:
+    break;
+  }
+  AutoBool interop_enabled =
+      ModuleList::GetGlobalModuleListProperties().GetSwiftEnableCxxInterop();
+  switch (interop_enabled) {
+  case AutoBool::True:
+    m_is_swift_cxx_interop_enabled = eLazyBoolYes;
+    break;
+  case AutoBool::False:
+    m_is_swift_cxx_interop_enabled = eLazyBoolNo;
+    break;
+  case AutoBool::Auto: {
+    // Look for the "-enable-experimental-cxx-interop" compile flag in the args
+    // of the compile units this module is composed of.
+    auto *sym_file = m_module ? m_module->GetSymbolFile() : nullptr;
+    if (sym_file) {
+      auto options = sym_file->GetCompileOptions();
+      for (auto &[cu, args] : options) {
+        if (cu->GetLanguage() != eLanguageTypeSwift)
+          continue;
+        for (const char *arg : args.GetArgumentArrayRef()) {
+          if (strcmp(arg, "-enable-experimental-cxx-interop") == 0) {
+            m_is_swift_cxx_interop_enabled = eLazyBoolYes;
+            break;
+          }
+        }
+        if (m_is_swift_cxx_interop_enabled == eLazyBoolYes)
+          break;
+      }
+    }
+    if (m_is_swift_cxx_interop_enabled == eLazyBoolCalculate)
+      m_is_swift_cxx_interop_enabled = eLazyBoolNo;
+  }
+  }
+  return m_is_swift_cxx_interop_enabled == eLazyBoolYes;
 }
 
 TypeSystemSwiftTypeRef::SwiftLanguageRuntimeHolder
@@ -2734,13 +2942,17 @@ SwiftASTContextSP TypeSystemSwiftTypeRefForExpressions::GetSwiftASTContext(
       process_sp = target_sp->GetProcessSP();
     if (llvm::Error error =
             swift_ast_context->PerformCompileUnitImports(sc, process_sp)) {
-      if (target_sp) {
+      std::string msg = llvm::toString(std::move(error));
+      // The async error stream is shown to the user but not persisted; also
+      // record the failure in the health log.
+      LLDB_LOG(lldb_private::GetSwiftHealthLog(),
+               "{0}: Could not import Swift modules for translation unit: {1}",
+               swift_ast_context->GetDescription(), msg);
+      if (target_sp)
         if (StreamSP errs_sp = target_sp->GetDebugger().GetAsyncErrorStream())
           errs_sp->Printf(
               "Could not import Swift modules for translation unit: %s",
-              llvm::toString(std::move(error)).c_str());
-      } else
-        llvm::consumeError(std::move(error));
+              msg.c_str());
     }
   };
 
@@ -2826,12 +3038,12 @@ TypeSystemSwiftTypeRefForExpressions::GetFrameBoundExecutionContext(
 CompilerType
 TypeSystemSwiftTypeRefForExpressions::ImportType(CompilerType type,
                                                  ExecutionContextRef exe_ctx) {
-  ConstString mangled_name = type.GetMangledTypeName();
+  ConstString mangled_name(type.GetMangledTypeName());
   if (mangled_name.IsEmpty())
     return {};
 
   // Copy the DWARF type cache entry from the source typesystem so
-  // that queries like IsMarkerProtocol work on the scratch typesystem.
+  // that queries like GetDebugInfoPayload work on the scratch typesystem.
   if (auto src_ts =
           type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwiftTypeRef>())
     if (auto type_sp = src_ts->GetCachedType(mangled_name))
@@ -2903,10 +3115,10 @@ TypeSystemSwiftTypeRef::AsMangledName(opaque_compiler_type_t type) const {
   return reinterpret_cast<const char *>(type);
 }
 
-ConstString
+std::string
 TypeSystemSwiftTypeRef::GetMangledTypeName(opaque_compiler_type_t type) {
-  // FIXME: Suboptimal performance, because the ConstString is looked up again.
-  return ConstString(AsMangledName(type));
+  const char *mangled_name = AsMangledName(type);
+  return mangled_name ? mangled_name : "";
 }
 
 void *TypeSystemSwiftTypeRef::ReconstructType(opaque_compiler_type_t type,
@@ -2925,9 +3137,10 @@ void *TypeSystemSwiftTypeRef::ReconstructType(opaque_compiler_type_t type,
   auto swift_ast_context = GetSwiftASTContext(sc);
   if (!swift_ast_context || swift_ast_context->HasFatalErrors())
     return nullptr;
-  void *result = llvm::expectedToOptional(swift_ast_context->ReconstructType(
-                                                 GetMangledTypeName(type)))
-                     .value_or(nullptr);
+  void *result =
+      llvm::expectedToOptional(swift_ast_context->ReconstructType(
+                                   ConstString(GetMangledTypeName(type))))
+          .value_or(nullptr);
 
   // This reconstruction likely induced a fatal error.
   if (!result && swift_ast_context->HasFatalErrors())
@@ -2977,74 +3190,118 @@ void TypeSystemSwiftTypeRef::SetCachedType(ConstString mangled,
   m_swift_type_map.Insert(mangled.GetCString(), type_sp);
 }
 
-bool TypeSystemSwiftTypeRef::IsMarkerProtocol(ConstString mangled_name) {
-  if (auto lldb_type = GetCachedType(mangled_name)) {
-    TypePayloadSwift payload(lldb_type->GetPayload());
-    return payload.IsMarkerProtocol();
-  }
-  return false;
+TypePayloadSwift
+TypeSystemSwiftTypeRef::GetDebugInfoPayload(ConstString mangled_name) {
+  if (TypeSP type_sp = GetCachedType(mangled_name))
+    return TypePayloadSwift(type_sp->GetPayload());
+  Type::Payload payload = 0;
+  if (m_debug_info_payload_map.Lookup(mangled_name.GetCString(), payload))
+    return TypePayloadSwift(payload);
+  if (TypeSP type_sp = LookupSwiftType(mangled_name))
+    payload = type_sp->GetPayload();
+  m_debug_info_payload_map.Insert(mangled_name.GetCString(), payload);
+  return TypePayloadSwift(payload);
 }
 
-llvm::Expected<swift::Demangle::NodePointer>
-TypeSystemSwiftTypeRef::RemoveMarkerProtocols(
-    swift::Demangle::Demangler &dem, swift::Demangle::NodePointer node,
-    swift::Mangle::ManglingFlavor flavor, ExecutionContext &exe_ctx) {
+/// \return whether \p type, the Type node of a protocol, names a protocol
+/// imported from Clang.
+static bool IsClangImportedProtocol(swift::Demangle::NodePointer type) {
   using namespace swift::Demangle;
-  if (!node)
-    return node;
+  if (!type || type->getKind() != Node::Kind::Type ||
+      type->getNumChildren() != 1)
+    return false;
+  NodePointer protocol = type->getFirstChild();
+  if (protocol->getKind() != Node::Kind::Protocol ||
+      protocol->getNumChildren() != 2)
+    return false;
+  NodePointer module = protocol->getFirstChild();
+  return module->getKind() == Node::Kind::Module &&
+         module->getText() == swift::MANGLING_MODULE_OBJC;
+}
 
-  // Find the per-module typesystem for marker protocol lookups, since
-  // the scratch typesystem has no DWARF type cache.
-  TypeSystemSwiftTypeRef *lookup_ts = this;
-  if (!GetModule()) {
-    if (auto *frame = exe_ctx.GetFramePtr()) {
-      SymbolContext sc = frame->GetSymbolContext(eSymbolContextModule);
-      if (sc.module_sp) {
-        auto ts_or_err =
-            sc.module_sp->GetTypeSystemForLanguage(eLanguageTypeSwift);
-        if (ts_or_err) {
-          if (auto *module_ts = llvm::dyn_cast_or_null<TypeSystemSwiftTypeRef>(
-                  ts_or_err->get()))
-            lookup_ts = module_ts;
-        } else
-          LLDB_LOG_ERRORV(
-              GetLog(LLDBLog::Types), ts_or_err.takeError(),
-              "Could not get Swift typesystem for marker protocol lookup: {0}");
-      }
-    }
-  }
-
-  // Strip marker protocols from every ProtocolList > TypeList in the tree.
+swift::Demangle::NodePointer TypeSystemSwiftTypeRef::RemoveMarkerProtocols(
+    swift::Demangle::Demangler &dem, swift::Demangle::NodePointer node,
+    swift::Mangle::ManglingFlavor flavor,
+    bool collapse_superclass_existentials) {
+  using namespace swift::Demangle;
   swift_demangle::NodeBuilder b(dem);
-  if (auto err = PreOrderTraversal(
-          node, [&](NodePointer current) -> llvm::Expected<bool> {
-            if (current->getKind() != Node::Kind::ProtocolList ||
-                current->getNumChildren() != 1 ||
-                current->getFirstChild()->getKind() != Node::Kind::TypeList)
-              return true;
+  auto get_payload = [&](NodePointer protocol) -> TypePayloadSwift {
+    auto mangling =
+        mangleNode(b.GlobalType(b.Node(Node::Kind::ProtocolList,
+                                       b.Node(Node::Kind::TypeList, protocol))),
+                   flavor);
+    if (!mangling.isSuccess()) {
+      LLDB_LOG(GetLog(LLDBLog::Types), "Could not mangle protocol {0}",
+               nodeToString(protocol));
+      return {};
+    }
+    return GetDebugInfoPayload(ConstString(mangling.result()));
+  };
+  auto is_empty_protocol_list = [](NodePointer node) {
+    return node->getKind() == Node::Kind::ProtocolList &&
+           node->getNumChildren() == 1 &&
+           node->getFirstChild()->getKind() == Node::Kind::TypeList &&
+           node->getFirstChild()->getNumChildren() == 0;
+  };
 
-            NodePointer type_list_node = current->getFirstChild();
-            llvm::SmallVector<size_t> to_remove;
-            for (size_t i = 0; i < type_list_node->getNumChildren(); ++i) {
-              // Mangle a single-protocol type for this child so we can look it
-              // up in the type cache.
-              auto *protocol_list = b.Node(
-                  Node::Kind::ProtocolList,
-                  b.Node(Node::Kind::TypeList, type_list_node->getChild(i)));
-              auto mangling = mangleNode(b.GlobalType(protocol_list), flavor);
-              if (!mangling.isSuccess())
-                return llvm::createStringError(
-                    "failed to mangle protocol in type: " +
-                    nodeToString(current));
-              if (lookup_ts->IsMarkerProtocol(ConstString(mangling.result())))
-                to_remove.push_back(i);
-            }
-            for (size_t i : llvm::reverse(to_remove))
-              type_list_node->removeChildAt(i);
-            return true;
-          }))
-    return std::move(err);
-  return node;
+  return Transform(dem, node, [&](NodePointer node) -> NodePointer {
+    switch (node->getKind()) {
+    case Node::Kind::ProtocolList: {
+      if (node->getNumChildren() != 1 ||
+          node->getFirstChild()->getKind() != Node::Kind::TypeList)
+        return node;
+      NodePointer protocols = node->getFirstChild();
+      NodePointer kept = dem.createNode(Node::Kind::TypeList);
+      bool dropped_requires_class = false;
+      bool kept_requires_class = false;
+      for (NodePointer protocol : *protocols) {
+        if (IsClangImportedProtocol(protocol)) {
+          kept->addChild(protocol, dem);
+          kept_requires_class = true;
+          continue;
+        }
+        TypePayloadSwift payload = get_payload(protocol);
+        if (payload.IsMarkerProtocol()) {
+          dropped_requires_class |= payload.IsClassConstrainedProtocol();
+        } else {
+          kept->addChild(protocol, dem);
+          kept_requires_class |= payload.IsClassConstrainedProtocol();
+        }
+      }
+      if (kept->getNumChildren() == protocols->getNumChildren())
+        return node;
+      NodePointer list = b.Node(Node::Kind::ProtocolList, kept);
+      if (dropped_requires_class && !kept_requires_class)
+        return b.Node(Node::Kind::ProtocolListWithAnyObject, list);
+      return list;
+    }
+    case Node::Kind::ProtocolListWithAnyObject:
+      if (node->getNumChildren() == 1 &&
+          node->getFirstChild()->getKind() ==
+              Node::Kind::ProtocolListWithAnyObject)
+        return node->getFirstChild();
+      return node;
+    case Node::Kind::ProtocolListWithClass: {
+      if (node->getNumChildren() != 2)
+        return node;
+      NodePointer list = node->getChild(0);
+      NodePointer superclass = node->getChild(1);
+      // A superclass already constrains the existential to classes.
+      if (list->getKind() == Node::Kind::ProtocolListWithAnyObject &&
+          list->getNumChildren() == 1)
+        list = list->getFirstChild();
+      if (collapse_superclass_existentials && is_empty_protocol_list(list) &&
+          superclass->getKind() == Node::Kind::Type &&
+          superclass->getNumChildren() == 1)
+        return superclass->getFirstChild();
+      if (list == node->getChild(0))
+        return node;
+      return b.Node(Node::Kind::ProtocolListWithClass, list, superclass);
+    }
+    default:
+      return node;
+    }
+  });
 }
 
 bool TypeSystemSwiftTypeRef::SupportsLanguage(lldb::LanguageType language) {
@@ -3059,25 +3316,11 @@ Status TypeSystemSwiftTypeRef::IsCompatible() {
   return {};
 }
 
-plugin::dwarf::DWARFASTParser *TypeSystemSwiftTypeRef::GetDWARFParser() {
-  if (!m_dwarf_ast_parser_up)
-    m_dwarf_ast_parser_up.reset(new DWARFASTParserSwift(*this));
-  return m_dwarf_ast_parser_up.get();
-}
-
-npdb::PdbAstBuilder *TypeSystemSwiftTypeRef::GetNativePDBParser() {
-  if (!m_pdb_ast_parser_up)
-    m_pdb_ast_parser_up =
-        std::make_unique<npdb::PdbAstBuilderSwift>(*this);
-  return m_pdb_ast_parser_up.get();
-}
-
 TypeSP
 TypeSystemSwiftTypeRef::FindTypeInModule(std::vector<CompilerContext> context,
                                          lldb_private::Module *M,
-                                         swift::Mangle::ManglingFlavor flavor) {
-  // DW_AT_linkage_name is not part of the accelerator table, so
-  // we need to search by decl context.
+                                         swift::Mangle::ManglingFlavor flavor,
+                                         ConstString mangled_name) {
   auto options =
       TypeQueryOptions::e_find_one | TypeQueryOptions::e_module_search;
   // FIXME: It would be nice to not need this.
@@ -3087,16 +3330,37 @@ TypeSystemSwiftTypeRef::FindTypeInModule(std::vector<CompilerContext> context,
     context.erase(context.begin());
     options = TypeQueryOptions::e_find_one;
   }
-  TypeQuery query(context, options);
-  query.SetLanguages(TypeSystemSwift::GetSupportedLanguagesForTypes());
+  auto has_mangled_name = [&](const TypeSP &type_sp) {
+    return type_sp && type_sp->GetForwardCompilerType().GetMangledTypeName() ==
+                          mangled_name.GetStringRef();
+  };
 
-  TypeResults results;
-  if (M)
-    M->FindTypes(query, results);
-
-  if (results.Done(query))
-    return results.GetFirstType();
-  return {};
+  // If the mangled name matches exactly we know we found the right type. If it
+  // doesn't match, we probably found a different type with the same context.
+  // For example, closures are not part of the decl context hierarchy, which
+  // means that two types with the exact same name declared in two closures
+  // which share the same context cannot be distinguished via a decl context
+  // query.
+  // In this case, don't stop at the first match, go through every match until
+  // the one with the matching mangled name is found.
+  TypeSP first;
+  for (auto query_options :
+       {options, options & ~TypeQueryOptions::e_find_one}) {
+    TypeQuery query(context, query_options);
+    query.SetLanguages(TypeSystemSwift::GetSupportedLanguagesForTypes());
+    TypeResults results;
+    if (M)
+      M->FindTypes(query, results);
+    for (const TypeSP &type_sp : results.GetTypeMap().Types()) {
+      if (!first)
+        first = type_sp;
+      if (!mangled_name || has_mangled_name(type_sp))
+        return type_sp;
+    }
+    if (!first)
+      return {};
+  }
+  return first;
 }
 
 TypeSP
@@ -3110,21 +3374,33 @@ TypeSystemSwiftTypeRef::FindTypeInModule(opaque_compiler_type_t opaque_type) {
     }
   }
 
+  ConstString mangled_name(GetMangledTypeName(opaque_type));
+
+  // Mangled names are unique, so try looking the type up by its mangled name
+  // first. If that fails (e.g. the type has no linkage name in the debug
+  // info), fall back to the less precise decl context lookup. Imported Clang
+  // types always take the decl context lookup, since the type they stand for
+  // is the one in the Clang module, not the Swift wrapper DIE that carries
+  // their mangled name.
+  if (M && !IsImportedType(opaque_type, nullptr))
+    if (TypeSP type_sp = FindTypeByMangledName(*M, mangled_name))
+      return type_sp;
+
   swift::Demangle::Demangler dem;
   auto maybe_context = BuildDeclContext(AsMangledName(opaque_type), dem);
   if (!maybe_context || maybe_context->empty()) {
     // Bailing out here means no module query is issued at all, which is easy to
     // mistake for a failed lookup, so make it visible.
-    LLDB_LOGV(GetLog(LLDBLog::Types),
-              "Could not build the decl context of {0}",
-              AsMangledName(opaque_type));
+    LLDB_LOG_VERBOSE(GetLog(LLDBLog::Types),
+                     "Could not build the decl context of {0}",
+                     AsMangledName(opaque_type));
     return {};
   }
 
   swift::Mangle::ManglingFlavor flavor =
       SwiftLanguageRuntime::GetManglingFlavor(AsMangledName(opaque_type));
   auto context = *maybe_context;
-  if (auto result = FindTypeInModule(context, M, flavor))
+  if (auto result = FindTypeInModule(context, M, flavor, mangled_name))
     return result;
 
   // Types with "Swift" as their module might actually belong to the
@@ -3133,7 +3409,7 @@ TypeSystemSwiftTypeRef::FindTypeInModule(opaque_compiler_type_t opaque_type) {
       context[0].kind != CompilerContextKind::Module)
     return {};
   context[0].name = ConstString("_Concurrency");
-  return FindTypeInModule(context, M, flavor);
+  return FindTypeInModule(context, M, flavor, mangled_name);
 }
 
 TypeSP
@@ -3303,12 +3579,12 @@ template <> bool Equivalent<CompilerType>(CompilerType l, CompilerType r) {
   // SILFunctionTypes the mapping isn't bijective.
   auto ast_ctx = r.GetTypeSystem().dyn_cast_or_null<SwiftASTContext>();
   if (((void *)llvm::expectedToOptional(
-           ast_ctx->ReconstructType(l.GetMangledTypeName()))
+           ast_ctx->ReconstructType(ConstString(l.GetMangledTypeName())))
            .value_or(nullptr)) == r.GetOpaqueQualType())
     return true;
 
-  ConstString lhs = l.GetMangledTypeName();
-  ConstString rhs = r.GetMangledTypeName();
+  ConstString lhs(l.GetMangledTypeName());
+  ConstString rhs(r.GetMangledTypeName());
 
   // Strip the mangling flavor prefix ($s or $e) for comparisons.
   auto strip_flavor = [](llvm::StringRef s) -> llvm::StringRef {
@@ -3421,6 +3697,12 @@ template <> bool Equivalent<ConstString>(ConstString l, ConstString r) {
   return l == r;
 }
 
+/// GetTypeName() and GetDisplayTypeName() return std::string, but compare
+/// with the lenient ConstString rules above.
+[[maybe_unused]] bool EquivalentTypeName(std::string l, std::string r) {
+  return Equivalent(ConstString(l), ConstString(r));
+}
+
 /// Version tailored to GetBitSize & friends.
 template <typename T>
 bool Equivalent(std::optional<T> l, std::optional<T> r) {
@@ -3451,6 +3733,50 @@ bool Equivalent(std::optional<CompilerType> l, std::optional<CompilerType> r) {
     return false;
   }
   return Equivalent(*l, *r);
+}
+
+/// Version tailored to GetChildAtIndex.
+template <>
+bool Equivalent(std::optional<ChildTypeInfo> l,
+                std::optional<ChildTypeInfo> r) {
+  if (!Equivalent(l ? std::optional<CompilerType>(l->type) : std::nullopt,
+                  r ? std::optional<CompilerType>(r->type) : std::nullopt))
+    return false;
+  // Ignore the other properties if SwiftASTContext found no child.
+  if (!l || !r || r->name.empty())
+    return true;
+  llvm::StringRef ast_name(r->name);
+  ast_name.consume_front("__ObjC.");
+  bool equivalent_name = llvm::StringRef(l->name).contains('.') ||
+                         ast_name.contains('.') || ast_name.starts_with("_") ||
+                         Equivalent(l->name, ast_name.str());
+  // Only the runtime detects some indirect enum cases.
+  uint64_t ast_language_flags =
+      r->language_flags |
+      (l->language_flags & TypeSystemSwift::LanguageFlags::eIsIndirectEnumCase);
+  auto check = [](bool equivalent, llvm::StringRef property) {
+    if (!equivalent)
+      llvm::dbgs() << "ChildTypeInfo::" << property << " diverges\n";
+    return equivalent;
+  };
+  return check(equivalent_name, "name") &&
+         check(r->language_flags ||
+                   Equivalent(std::optional<uint64_t>(l->byte_size),
+                              std::optional<uint64_t>(r->byte_size)),
+               "byte_size") &&
+         check(Equivalent(std::optional<uint64_t>(l->byte_offset),
+                          std::optional<uint64_t>(r->byte_offset)),
+               "byte_offset") &&
+         check(Equivalent(l->bitfield_bit_offset, r->bitfield_bit_offset),
+               "bitfield_bit_offset") &&
+         check(Equivalent(l->bitfield_bit_size, r->bitfield_bit_size),
+               "bitfield_bit_size") &&
+         check(Equivalent(l->is_base_class, r->is_base_class),
+               "is_base_class") &&
+         check(Equivalent(l->is_deref_of_parent, r->is_deref_of_parent),
+               "is_deref_of_parent") &&
+         check(Equivalent(l->language_flags, ast_language_flags),
+               "language_flags");
 }
 
 // Introduced for `GetNumChildren`.
@@ -3509,8 +3835,11 @@ constexpr ExecutionContextScope *g_no_exe_ctx = nullptr;
         return result;                                                         \
     bool equivalent = !ReconstructType(TYPE) /* missing .swiftmodule */ ||     \
                       (COMPARISON(result, swift_ast_ctx->REFERENCE ARGS));     \
-    if (!equivalent)                                                           \
-      llvm::dbgs() << "failing type was " << (const char *)TYPE << "\n";       \
+    if (!equivalent) {                                                         \
+      const char *_name = AsMangledName(TYPE);                                 \
+      llvm::dbgs() << "failing type was " << (_name ? _name : "<null>")        \
+                   << "\n";                                                    \
+    }                                                                          \
     assert(equivalent &&                                                       \
            "TypeSystemSwiftTypeRef diverges from SwiftASTContext");            \
     return result;                                                             \
@@ -3547,8 +3876,11 @@ constexpr ExecutionContextScope *g_no_exe_ctx = nullptr;
       if (!result)                                                             \
         llvm::consumeError(result.takeError());                                \
     }                                                                          \
-    if (!equivalent)                                                           \
-      llvm::dbgs() << "failing type was " << (const char *)TYPE << "\n";       \
+    if (!equivalent) {                                                         \
+      const char *_name = AsMangledName(TYPE);                                 \
+      llvm::dbgs() << "failing type was " << (_name ? _name : "<null>")        \
+                   << "\n";                                                    \
+    }                                                                          \
     assert(equivalent &&                                                       \
            "TypeSystemSwiftTypeRef diverges from SwiftASTContext");            \
     return IMPL();                                                             \
@@ -3645,7 +3977,8 @@ swift::Demangle::NodePointer TypeSystemSwiftTypeRef::DemangleCanonicalType(
     const ExecutionContext *exe_ctx) {
   using namespace swift::Demangle;
   CompilerType type = GetCanonicalType(opaque_type, exe_ctx);
-  return GetDemangledType(dem, type.GetMangledTypeName().GetStringRef());
+  return GetDemangledType(
+      dem, ConstString(type.GetMangledTypeName()).GetStringRef());
 }
 
 swift::Demangle::NodePointer
@@ -3667,7 +4000,8 @@ TypeSystemSwiftTypeRef::DemangleCanonicalOutermostType(
     CompilerType ast_type =
         ReconstructType({weak_from_this(), type}, exe_ctx).GetCanonicalType();
 
-    canonical = GetDemangledType(dem, ast_type.GetMangledTypeName());
+    canonical = GetDemangledType(
+        dem, ConstString(ast_type.GetMangledTypeName()).GetStringRef());
     if (canonical &&
         canonical->getKind() == swift::Demangle::Node::Kind::TypeAlias)
       return nullptr;
@@ -3800,6 +4134,72 @@ bool TypeSystemSwiftTypeRef::IsAggregateType(opaque_compiler_type_t type) {
                       (ReconstructType(type)));
 }
 
+/// Add the floating-point leaves of \p aggregate to a homogeneous aggregate of
+/// \p count values of \p base_type. Return false if \p aggregate can't be
+/// decomposed that way.
+static bool CollectHomogeneousAggregate(CompilerType aggregate,
+                                        ExecutionContext &exe_ctx,
+                                        CompilerType &base_type,
+                                        uint32_t &base_byte_size,
+                                        uint32_t &count) {
+  Flags flags(aggregate.GetTypeInfo());
+  if (flags.Test(eTypeIsFloat) ||
+      !flags.AnySet(eTypeIsStructUnion | eTypeIsTuple))
+    return false;
+  uint32_t num_children =
+      llvm::expectedToOptional(
+          aggregate.GetNumChildren(/*omit_empty_base_classes=*/true, &exe_ctx))
+          .value_or(0);
+  for (uint32_t idx = 0; idx < num_children; ++idx) {
+    llvm::Expected<ChildTypeInfo> child = aggregate.GetChildAtIndex(
+        &exe_ctx, idx, /*transparent_pointers=*/false,
+        /*omit_empty_base_classes=*/true, /*ignore_array_bounds=*/false,
+        /*valobj=*/nullptr);
+    if (!child) {
+      llvm::consumeError(child.takeError());
+      return false;
+    }
+    // Swift doesn't pass empty fields.
+    if (child->byte_size == 0)
+      continue;
+    if (child->type.GetTypeInfo() & eTypeIsFloat) {
+      if (!base_type) {
+        base_type = child->type;
+        base_byte_size = child->byte_size;
+      } else if (child->byte_size != base_byte_size) {
+        return false;
+      }
+      ++count;
+      continue;
+    }
+    if (!CollectHomogeneousAggregate(child->type, exe_ctx, base_type,
+                                     base_byte_size, count))
+      return false;
+  }
+  return true;
+}
+
+uint32_t
+TypeSystemSwiftTypeRef::IsHomogeneousAggregate(opaque_compiler_type_t type,
+                                               CompilerType *base_type_ptr) {
+  ExecutionContext exe_ctx = GetExecutionContextForType(type).Lock(false);
+  if (!exe_ctx.HasTargetScope())
+    if (TargetSP target_sp = GetTargetWP().lock())
+      target_sp->CalculateExecutionContext(exe_ctx);
+
+  CompilerType base_type;
+  uint32_t base_byte_size = 0;
+  uint32_t count = 0;
+  if (!CollectHomogeneousAggregate({weak_from_this(), type}, exe_ctx, base_type,
+                                   base_byte_size, count))
+    return 0;
+  if (count == 0)
+    return 0;
+  if (base_type_ptr)
+    *base_type_ptr = base_type;
+  return count;
+}
+
 bool TypeSystemSwiftTypeRef::IsDefined(opaque_compiler_type_t type) {
   auto impl = [&]() -> bool { return type; };
   VALIDATE_AND_RETURN(impl, IsDefined, type, g_no_exe_ctx,
@@ -3844,6 +4244,8 @@ size_t TypeSystemSwiftTypeRef::GetNumberOfFunctionArguments(
         node = node->getFirstChild();
         if (node->getKind() == Node::Kind::Tuple)
           return node->getNumChildren();
+        // A single argument is not a tuple.
+        return 1;
       }
     }
     return num_args;
@@ -3891,6 +4293,8 @@ TypeSystemSwiftTypeRef::GetFunctionArgumentAtIndex(opaque_compiler_type_t type,
               ++num_args;
             }
           }
+        else if (index == 0)
+          return RemangleAsType(dem, child->getFirstChild(), flavor);
       }
     }
     return {};
@@ -3928,7 +4332,7 @@ bool TypeSystemSwiftTypeRef::IsPossibleDynamicType(opaque_compiler_type_t type,
 
       if (node->getKind() == Node::Kind::TypeAlias) {
         auto resolved = ResolveTypeAlias(dem, node, flavor);
-        if (auto *n = std::get<swift::Demangle::NodePointer>(resolved))
+        if (auto *n = resolved.swift_type)
           node = n;
       }
 
@@ -4030,7 +4434,7 @@ uint32_t TypeSystemSwiftTypeRef::GetPointerByteSize() {
   VALIDATE_AND_RETURN_STATIC(impl, GetPointerByteSize);
 }
 // Accessors
-ConstString TypeSystemSwiftTypeRef::GetTypeName(opaque_compiler_type_t type,
+std::string TypeSystemSwiftTypeRef::GetTypeName(opaque_compiler_type_t type,
                                                 bool BaseOnly) {
   auto impl = [&]() {
     using namespace swift::Demangle;
@@ -4049,13 +4453,13 @@ ConstString TypeSystemSwiftTypeRef::GetTypeName(opaque_compiler_type_t type,
           << mangling.error().line << ">";
       remangled = buf.str();
     }
-    return ConstString(SwiftLanguageRuntime::DemangleSymbolAsString(
-        remangled, SwiftLanguageRuntime::eTypeName));
+    return SwiftLanguageRuntime::DemangleSymbolAsString(
+        remangled, SwiftLanguageRuntime::eTypeName);
   };
-  VALIDATE_AND_RETURN(impl, GetTypeName, type, g_no_exe_ctx,
-                      (ReconstructType(type), false));
+  VALIDATE_AND_RETURN_CUSTOM(impl, GetTypeName, type, EquivalentTypeName,
+                             g_no_exe_ctx, (ReconstructType(type), false));
 }
-ConstString
+std::string
 TypeSystemSwiftTypeRef::GetDisplayTypeName(opaque_compiler_type_t type,
                                            const SymbolContext *sc) {
   auto impl = [&]() {
@@ -4074,11 +4478,11 @@ TypeSystemSwiftTypeRef::GetDisplayTypeName(opaque_compiler_type_t type,
           << mangling.error().line << ">";
       remangled = buf.str();
     }
-    return ConstString(SwiftLanguageRuntime::DemangleSymbolAsString(
-        remangled, SwiftLanguageRuntime::eDisplayTypeName, sc));
+    return SwiftLanguageRuntime::DemangleSymbolAsString(
+        remangled, SwiftLanguageRuntime::eDisplayTypeName, sc);
   };
-  VALIDATE_AND_RETURN(impl, GetDisplayTypeName, type, g_no_exe_ctx,
-                      (ReconstructType(type), sc));
+  VALIDATE_AND_RETURN_CUSTOM(impl, GetDisplayTypeName, type, EquivalentTypeName,
+                             g_no_exe_ctx, (ReconstructType(type), sc));
 }
 
 uint32_t TypeSystemSwiftTypeRef::GetTypeInfo(
@@ -4193,8 +4597,8 @@ TypeSystemSwiftTypeRef::GetCanonicalType(opaque_compiler_type_t type,
                AsMangledName(type));
       if (!ast_type)
         return CompilerType();
-      CompilerType result =
-          GetTypeFromMangledTypename(ast_type.GetMangledTypeName());
+      CompilerType result = GetTypeFromMangledTypename(
+          ConstString(ast_type.GetMangledTypeName()));
       if (result && !llvm::isa<TypeSystemSwiftTypeRefForExpressions>(this))
         DiagnoseSwiftASTContextFallback(FUNC_NAME, type);
       return result;
@@ -4414,6 +4818,64 @@ CompilerType TypeSystemSwiftTypeRef::GetVoidFunctionType(
   NodePointer ret_tuple = dem.createNode(Node::Kind::Tuple);
   ret_ty->addChild(ret_tuple, dem);
   return RemangleAsType(dem, type, flavor);
+}
+
+CompilerType TypeSystemSwiftTypeRef::GetFunctionTypeFromMangledSymbol(
+    llvm::StringRef mangled_name) {
+  using namespace swift::Demangle;
+  Demangler dem;
+  NodePointer global = dem.demangleSymbol(mangled_name);
+  if (!global || global->getKind() != Node::Kind::Global ||
+      !global->hasChildren())
+    return {};
+  NodePointer entity = global->getFirstChild();
+  // An async funclet is a part of the function in the second child.
+  if (global->getNumChildren() == 2 &&
+      (entity->getKind() == Node::Kind::AsyncAwaitResumePartialFunction ||
+       entity->getKind() == Node::Kind::AsyncSuspendResumePartialFunction))
+    entity = global->getChild(1);
+  // TODO: Thunks and specializations have a second child. Their signature is
+  // not the mangled function type.
+  else if (global->getNumChildren() != 1)
+    return {};
+  if (entity->getKind() == Node::Kind::Static && entity->hasChildren())
+    entity = entity->getFirstChild();
+  switch (entity->getKind()) {
+  case Node::Kind::Function:
+  case Node::Kind::Allocator:
+  case Node::Kind::Constructor:
+  case Node::Kind::ExplicitClosure:
+  case Node::Kind::ImplicitClosure:
+  case Node::Kind::Getter:
+    break;
+  default:
+    // A type metadata accessor, for example, ends in the type of its
+    // metadata.
+    return {};
+  }
+  if (!entity->hasChildren())
+    return {};
+  NodePointer type = entity->getLastChild();
+  // A getter mangles the type of its variable.
+  if (entity->getKind() == Node::Kind::Getter &&
+      type->getKind() == Node::Kind::Variable && type->hasChildren() &&
+      type->getLastChild()->getKind() == Node::Kind::Type) {
+    NodePointer args_ty = dem.createNode(Node::Kind::Type);
+    args_ty->addChild(dem.createNode(Node::Kind::Tuple), dem);
+    NodePointer args = dem.createNode(Node::Kind::ArgumentTuple);
+    args->addChild(args_ty, dem);
+    NodePointer rett = dem.createNode(Node::Kind::ReturnType);
+    rett->addChild(type->getLastChild(), dem);
+    NodePointer fnty = dem.createNode(Node::Kind::FunctionType);
+    fnty->addChild(args, dem);
+    fnty->addChild(rett, dem);
+    type = dem.createNode(Node::Kind::Type);
+    type->addChild(fnty, dem);
+  }
+  if (type->getKind() != Node::Kind::Type)
+    return {};
+  return RemangleAsType(dem, type,
+                        SwiftLanguageRuntime::GetManglingFlavor(mangled_name));
 }
 
 // Exploring the type
@@ -4800,7 +5262,8 @@ TypeSystemSwiftTypeRef::GetDescriptorFinder(ExecutionContextScope *exe_scope) {
       }
     }
   }
-  return llvm::cast<DWARFASTParserSwift>(GetDWARFParser());
+  return llvm::cast_or_null<DWARFASTParserSwift>(
+      plugin::dwarf::DWARFASTParser::GetParser(*this));
 }
 
 swift::Demangle::NodePointer TypeSystemSwiftTypeRef::GetClangTypeTypeNode(
@@ -4829,41 +5292,31 @@ CompilerType TypeSystemSwiftTypeRef::ConvertClangTypeToSwiftType(
   swift::Demangle::NodePointer node =
       GetClangTypeTypeNode(dem, clang_type, flavor);
   CompilerType result = RemangleAsType(dem, node, flavor);
-  m_imported_type_map.Insert(result.GetMangledTypeName().AsCString(nullptr),
-                             clang_type);
+  // A pointer to a foreign reference type converts to the type itself, which
+  // stands for the Clang record.
+  CompilerType pointee;
+  if (result && clang_type.IsPointerType(&pointee) &&
+      IsForeignReferenceType(result.GetOpaqueQualType()))
+    clang_type = pointee;
+  m_imported_type_map.Insert(
+      ConstString(result.GetMangledTypeName()).AsCString(nullptr), clang_type);
   return result;
 }
 
-llvm::Expected<CompilerType>
-TypeSystemSwiftTypeRef::GetChildCompilerTypeAtIndex(
+llvm::Expected<ChildTypeInfo> TypeSystemSwiftTypeRef::GetChildAtIndex(
     opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
     bool transparent_pointers, bool omit_empty_base_classes,
-    bool ignore_array_bounds, std::string &child_name,
-    uint32_t &child_byte_size, int32_t &child_byte_offset,
-    uint32_t &child_bitfield_bit_size, uint32_t &child_bitfield_bit_offset,
-    bool &child_is_base_class, bool &child_is_deref_of_parent,
-    ValueObject *valobj, uint64_t &language_flags) {
+    bool ignore_array_bounds, ValueObject *valobj) {
   static constexpr const char *FUNC_NAME = __FUNCTION__;
-  child_name = "";
-  child_byte_size = 0;
-  child_byte_offset = 0;
-  child_bitfield_bit_size = 0;
-  child_bitfield_bit_offset = 0;
-  child_is_base_class = false;
-  child_is_deref_of_parent = false;
-  language_flags = 0;
-  auto fallback = [&]() -> llvm::Expected<CompilerType> {
+  auto fallback = [&]() -> llvm::Expected<ChildTypeInfo> {
     LLDB_LOG(GetLog(LLDBLog::Types),
              "Had to engage SwiftASTContext fallback for type {0}, field #{1}.",
              AsMangledName(type), idx);
     if (auto swift_ast_context =
             GetSwiftASTContext(GetSymbolContextForType(type, exe_ctx)))
-      return swift_ast_context->GetChildCompilerTypeAtIndex(
+      return swift_ast_context->GetChildAtIndex(
           ReconstructType(type, exe_ctx), exe_ctx, idx, transparent_pointers,
-          omit_empty_base_classes, ignore_array_bounds, child_name,
-          child_byte_size, child_byte_offset, child_bitfield_bit_size,
-          child_bitfield_bit_offset, child_is_base_class,
-          child_is_deref_of_parent, valobj, language_flags);
+          omit_empty_base_classes, ignore_array_bounds, valobj);
     return llvm::createStringError("no SwiftASTContext");
   };
   std::optional<unsigned> ast_num_children;
@@ -4877,7 +5330,7 @@ TypeSystemSwiftTypeRef::GetChildCompilerTypeAtIndex(
                                             omit_empty_base_classes, exe_ctx));
     return ast_num_children.value_or(0);
   };
-  auto impl = [&]() -> llvm::Expected<CompilerType> {
+  auto impl = [&]() -> llvm::Expected<ChildTypeInfo> {
     std::string error = "unknown error";
     ExecutionContextScope *exe_scope = nullptr;
     if (exe_ctx)
@@ -4885,19 +5338,17 @@ TypeSystemSwiftTypeRef::GetChildCompilerTypeAtIndex(
     if (exe_scope) {
       if (auto *runtime =
               SwiftLanguageRuntime::Get(exe_scope->CalculateProcess())) {
-        auto result = runtime->GetChildCompilerTypeAtIndex(
+        auto result = runtime->GetChildAtIndex(
             GetCanonicalType(type, exe_ctx), idx, transparent_pointers,
-            omit_empty_base_classes, ignore_array_bounds, child_name,
-            child_byte_size, child_byte_offset, child_bitfield_bit_size,
-            child_bitfield_bit_offset, child_is_base_class,
-            child_is_deref_of_parent, valobj, language_flags);
-        if (result && *result) {
+            omit_empty_base_classes, ignore_array_bounds, valobj);
+        if (result && result->type) {
           // This type is treated specially by ClangImporter.  It's really a
           // typedef to NSString *, but ClangImporter introduces an extra
           // layer of indirection that we simulate here.
           if (llvm::StringRef(AsMangledName(type))
                   .ends_with("sSo18NSNotificationNameaD"))
-            return GetTypeFromMangledTypename(ConstString("$sSo8NSStringCD"));
+            result->type =
+                GetTypeFromMangledTypename(ConstString("$sSo8NSStringCD"));
           return result;
         }
         if (!result)
@@ -4951,59 +5402,22 @@ TypeSystemSwiftTypeRef::GetChildCompilerTypeAtIndex(
           runtime->GetNumChildren({weak_from_this(), type}, exe_scope))
           .value_or(0))
     return result;
-  // When the child compiler type is an anonymous clang type,
-  // GetChildCompilerTypeAtIndex will return the clang type directly. In this
-  // case validation will fail as it can't correctly compare the mangled 
-  // clang and Swift names, so return early.
+  // When the child is an anonymous clang type, GetChildAtIndex returns the
+  // clang type directly, and validation can't compare the mangled clang and
+  // Swift names, so return early.
   if (result) {
     if (auto ts_clang =
-            result->GetTypeSystem().dyn_cast_or_null<TypeSystemClang>())
-      if (ts_clang->IsAnonymousType(result->GetOpaqueQualType()))
+            result->type.GetTypeSystem().dyn_cast_or_null<TypeSystemClang>())
+      if (ts_clang->IsAnonymousType(result->type.GetOpaqueQualType()))
         return result;
   } else {
     llvm::consumeError(result.takeError());
   }
-  std::string ast_child_name;
-  uint32_t ast_child_byte_size = 0;
-  int32_t ast_child_byte_offset = 0;
-  uint32_t ast_child_bitfield_bit_size = 0;
-  uint32_t ast_child_bitfield_bit_offset = 0;
-  bool ast_child_is_base_class = false;
-  bool ast_child_is_deref_of_parent = false;
-  uint64_t ast_language_flags = 0;
-  auto defer = llvm::scope_exit([&] {
-    // Ignore if SwiftASTContext got no result.
-    if (ast_child_name.empty())
-      return;
-    llvm::StringRef suffix(ast_child_name);
-    if (suffix.consume_front("__ObjC."))
-      ast_child_name = suffix.str();
-    assert((llvm::StringRef(child_name).contains('.') ||
-            llvm::StringRef(ast_child_name).contains('.') ||
-            llvm::StringRef(ast_child_name).starts_with("_") ||
-            Equivalent(child_name, ast_child_name)));
-    assert(ast_language_flags ||
-           (Equivalent(std::optional<uint64_t>(child_byte_size),
-                       std::optional<uint64_t>(ast_child_byte_size))));
-    assert(Equivalent(std::optional<uint64_t>(child_byte_offset),
-                      std::optional<uint64_t>(ast_child_byte_offset)));
-    assert(
-        Equivalent(child_bitfield_bit_offset, ast_child_bitfield_bit_offset));
-    assert(Equivalent(child_bitfield_bit_size, ast_child_bitfield_bit_size));
-    assert(Equivalent(child_is_base_class, ast_child_is_base_class));
-    assert(Equivalent(child_is_deref_of_parent, ast_child_is_deref_of_parent));
-    // There are cases where only the runtime correctly detects an indirect enum.
-    ast_language_flags |= (language_flags & LanguageFlags::eIsIndirectEnumCase);
-    assert(Equivalent(language_flags, ast_language_flags));
-  });
 #endif
-  VALIDATE_AND_RETURN_EXPECTED(
-      impl, GetChildCompilerTypeAtIndex, type, exe_ctx,
-      (ReconstructType(type, exe_ctx), exe_ctx, idx, transparent_pointers,
-       omit_empty_base_classes, ignore_array_bounds, ast_child_name,
-       ast_child_byte_size, ast_child_byte_offset, ast_child_bitfield_bit_size,
-       ast_child_bitfield_bit_offset, ast_child_is_base_class,
-       ast_child_is_deref_of_parent, valobj, ast_language_flags));
+  VALIDATE_AND_RETURN_EXPECTED(impl, GetChildAtIndex, type, exe_ctx,
+                               (ReconstructType(type, exe_ctx), exe_ctx, idx,
+                                transparent_pointers, omit_empty_base_classes,
+                                ignore_array_bounds, valobj));
 }
 
 size_t TypeSystemSwiftTypeRef::GetIndexOfChildMemberWithName(
@@ -5014,7 +5428,7 @@ size_t TypeSystemSwiftTypeRef::GetIndexOfChildMemberWithName(
             SwiftLanguageRuntime::Get(exe_scope->CalculateProcess())) {
       auto found_numidx = runtime->GetIndexOfChildMemberWithName(
           GetCanonicalType(type, exe_ctx), name, exe_ctx,
-          omit_empty_base_classes, true, child_indexes);
+          omit_empty_base_classes, child_indexes);
       // Only use the SwiftASTContext fallback if there was an
       // error. If the runtime had complete type info and couldn't
       // find a result, don't waste time retrying.
@@ -5221,10 +5635,10 @@ TypeSystemSwiftTypeRef::GetAsClangTypeOrNull(lldb::opaque_compiler_type_t type,
       node->getNumChildren() == 2 && node->getChild(0)->hasText() &&
       node->getChild(0)->getText() == swift::MANGLING_MODULE_OBJC &&
       node->getChild(1)->hasText()) {
-    auto node_clangtype = ResolveTypeAlias(dem, node, flavor,
-                                           /*prefer_clang_types*/ true);
-    if (node_clangtype.second)
-      return node_clangtype.second;
+    auto resolved = ResolveTypeAlias(dem, node, flavor,
+                                     /*prefer_clang_types*/ true);
+    if (resolved.clang_type)
+      return resolved.clang_type;
   }
   CompilerType clang_type;
   bool imported = IsImportedType(type, &clang_type);
@@ -5504,12 +5918,11 @@ TypeSystemSwiftTypeRef::GetInstanceType(opaque_compiler_type_t type,
 CompilerType TypeSystemSwiftTypeRef::CreateSILPackType(CompilerType type,
                                                        bool indirect) {
   using namespace swift::Demangle;
-  auto mangled_name = type.GetMangledTypeName().GetStringRef();
+  std::string mangled_name = type.GetMangledTypeName();
   auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
 
   Demangler dem;
-  NodePointer node =
-      GetDemangledType(dem, type.GetMangledTypeName().GetStringRef());
+  NodePointer node = GetDemangledType(dem, mangled_name);
   if (!node)
     return {};
   NodePointer pack_type = dem.createNode(indirect ? Node::Kind::SILPackIndirect
@@ -5524,7 +5937,8 @@ static std::optional<TypeSystemSwiftTypeRef::PackTypeInfo>
 decodeSILPackType(swift::Demangle::Demangler &dem, CompilerType type,
                   swift::Demangle::NodePointer &node) {
   TypeSystemSwiftTypeRef::PackTypeInfo info;
-  node = GetDemangledType(dem, type.GetMangledTypeName().GetStringRef());
+  node = GetDemangledType(
+      dem, ConstString(type.GetMangledTypeName()).GetStringRef());
   if (!node)
     return {};
   switch (node->getKind()) {
@@ -5560,7 +5974,7 @@ CompilerType TypeSystemSwiftTypeRef::GetSILPackElementAtIndex(CompilerType type,
                                                               unsigned i) {
   using namespace swift::Demangle;
 
-  auto mangled_name = type.GetMangledTypeName().GetStringRef();
+  std::string mangled_name = type.GetMangledTypeName();
   auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
 
   Demangler dem;
@@ -5606,7 +6020,8 @@ CompilerType TypeSystemSwiftTypeRef::CreateTupleType(
       auto *type = dem.createNode(Node::Kind::Type);
       tuple_element->addChild(type, dem);
       auto *element_type = GetDemangledType(
-          dem, element.element_type.GetMangledTypeName().GetStringRef());
+          dem, ConstString(element.element_type.GetMangledTypeName())
+                   .GetStringRef());
       if (!element_type)
         return {};
       type->addChild(element_type, dem);
@@ -5789,6 +6204,7 @@ bool TypeSystemSwiftTypeRef::DumpTypeValue(
     case Node::Kind::BuiltinTypeName:
     case Node::Kind::DependentGenericParamType:
     case Node::Kind::FunctionType:
+    case Node::Kind::ThinFunctionType:
     case Node::Kind::NoEscapeFunctionType:
     case Node::Kind::CFunctionPointer:
     case Node::Kind::ObjCBlock:
@@ -5849,10 +6265,19 @@ bool TypeSystemSwiftTypeRef::DumpTypeValue(
                                  bitfield_bit_size, bitfield_bit_offset,
                                  exe_scope);
       }
+      // Like a class reference, a foreign reference is a pointer.
+      if (IsForeignReferenceType(type)) {
+        if (is_base_class)
+          return false;
+        return DumpDataExtractor(data, &s, data_offset, eFormatPointer,
+                                 data_byte_size, item_count, UINT32_MAX,
+                                 LLDB_INVALID_ADDRESS, bitfield_bit_size,
+                                 bitfield_bit_offset, exe_scope);
+      }
       // In some instances, a swift `structure` wraps an objc enum. The enum
       // case needs to be handled, but structs are no-ops.
       auto resolved = ResolveTypeAlias(dem, node, flavor, true);
-      auto resolved_type = std::get<CompilerType>(resolved);
+      auto resolved_type = resolved.clang_type;
       if (!resolved_type)
         return false;
 
@@ -6023,6 +6448,10 @@ TypeSystemSwiftTypeRef::GetTypeBitAlign(opaque_compiler_type_t type,
     if (type_sp->GetLayoutCompilerType().GetOpaqueQualType() != type)
       return type_sp->GetLayoutCompilerType().GetTypeBitAlign(exe_scope);
 
+  // A foreign reference is a pointer to the Clang object.
+  if (IsForeignReferenceType(type))
+    return GetPointerByteSize() * 8;
+
   // Clang types can be resolved even without a process.
   if (CompilerType clang_type = GetAsClangTypeOrNull(type)) {
     // Swift doesn't know pointers: return the size alignment of the
@@ -6072,7 +6501,7 @@ bool TypeSystemSwiftTypeRef::IsSIMDType(CompilerType type) {
   using namespace swift::Demangle;
   Demangler dem;
   swift::Demangle::NodePointer global =
-      dem.demangleSymbol(type.GetMangledTypeName().GetStringRef());
+      dem.demangleSymbol(ConstString(type.GetMangledTypeName()).GetStringRef());
   using Kind = swift::Demangle::Node::Kind;
   auto *simd_storage = swift_demangle::ChildAtPath(
       global, {Kind::TypeMangling, Kind::Type, Kind::Structure});
@@ -6154,7 +6583,7 @@ CompilerType TypeSystemSwiftTypeRef::GetOptionalType(CompilerType type) {
   using namespace swift::Demangle;
   Demangler dem;
   swift::Demangle::NodePointer global =
-      dem.demangleSymbol(type.GetMangledTypeName().GetStringRef());
+      dem.demangleSymbol(ConstString(type.GetMangledTypeName()).GetStringRef());
   using Kind = swift::Demangle::Node::Kind;
   auto *bge = swift_demangle::ChildAtPath(
       global, {Kind::TypeMangling, Kind::Type, Kind::BoundGenericEnum});
@@ -6215,13 +6644,12 @@ TypeSystemSwiftTypeRef::GetTypedefedType(opaque_compiler_type_t type) {
       return {};
     auto flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
 
-    auto pair = ResolveTypeAlias(dem, node, flavor);
+    auto alias = ResolveTypeAlias(dem, node, flavor);
     NodePointer type_node = dem.createNode(Node::Kind::Type);
-    if (NodePointer resolved = std::get<swift::Demangle::NodePointer>(pair)) {
+    if (NodePointer resolved = alias.swift_type) {
       type_node->addChild(resolved, dem);
     } else {
-      NodePointer clang_node =
-          GetClangTypeNode(std::get<CompilerType>(pair), dem, flavor);
+      NodePointer clang_node = GetClangTypeNode(alias.clang_type, dem, flavor);
       if (!clang_node)
         return {};
       type_node->addChild(clang_node, dem);

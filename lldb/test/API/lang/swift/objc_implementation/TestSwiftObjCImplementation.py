@@ -7,8 +7,8 @@ import lldbsuite.test.lldbutil as lldbutil
 class TestCase(TestBase):
 
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipUnlessFoundation
+    @swiftClangImporterTest
+    @requireObjCFoundation
     def test(self):
         self.build()
         lldbutil.run_to_source_breakpoint(

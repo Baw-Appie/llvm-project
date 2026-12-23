@@ -18,34 +18,34 @@ struct s1 {
 // NOPQ-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // NOPQ-NEXT:    store ptr [[P]], ptr [[P_ADDR]], align 8
 // NOPQ-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[P_ADDR]], align 8
-// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds [[STRUCT_S1:%.*]], ptr [[TMP0]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 4
 // NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds i8, ptr [[TMP1]], i64 1
-// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    store ptr [[TMP1]], ptr [[TMP3]], align 8
-// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    store ptr [[TMP2]], ptr [[TMP4]], align 8
-// NOPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// NOPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // NOPQ-NEXT:    store ptr [[TMP1]], ptr [[TMP5]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // NOPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// NOPQ-NEXT:    [[TMP6:%.*]] = icmp ne ptr [[WIDE_PTR_PTR]], null, !annotation [[META1:![0-9]+]]
-// NOPQ-NEXT:    br i1 [[TMP6]], label %[[BOUNDSCHECK_NOTNULL:.*]], label %[[BOUNDSCHECK_NULL:.*]], !annotation [[META1]]
+// NOPQ-NEXT:    [[TMP6:%.*]] = icmp ne ptr [[WIDE_PTR_PTR]], null, !annotation [[META4:![0-9]+]]
+// NOPQ-NEXT:    br i1 [[TMP6]], label %[[BOUNDSCHECK_NOTNULL:.*]], label %[[BOUNDSCHECK_NULL:.*]], !annotation [[META4]]
 // NOPQ:       [[BOUNDSCHECK_NOTNULL]]:
-// NOPQ-NEXT:    [[TMP7:%.*]] = icmp ult ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_UB]], !annotation [[META2:![0-9]+]]
-// NOPQ-NEXT:    br i1 [[TMP7]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META2]]
+// NOPQ-NEXT:    [[TMP7:%.*]] = icmp ult ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_UB]], !annotation [[META5:![0-9]+]]
+// NOPQ-NEXT:    br i1 [[TMP7]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META5]]
 // NOPQ:       [[TRAP]]:
-// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3:[0-9]+]], !annotation [[META2]]
-// NOPQ-NEXT:    unreachable, !annotation [[META2]]
+// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3:[0-9]+]], !annotation [[META5]]
+// NOPQ-NEXT:    unreachable, !annotation [[META5]]
 // NOPQ:       [[CONT]]:
-// NOPQ-NEXT:    [[TMP8:%.*]] = icmp uge ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_LB]], !annotation [[META4:![0-9]+]]
-// NOPQ-NEXT:    br i1 [[TMP8]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META4]]
+// NOPQ-NEXT:    [[TMP8:%.*]] = icmp uge ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_LB]], !annotation [[META7:![0-9]+]]
+// NOPQ-NEXT:    br i1 [[TMP8]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META7]]
 // NOPQ:       [[TRAP1]]:
-// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META4]]
-// NOPQ-NEXT:    unreachable, !annotation [[META4]]
+// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META7]]
+// NOPQ-NEXT:    unreachable, !annotation [[META7]]
 // NOPQ:       [[CONT2]]:
 // NOPQ-NEXT:    br label %[[BOUNDSCHECK_NULL]]
 // NOPQ:       [[BOUNDSCHECK_NULL]]:
@@ -58,34 +58,34 @@ struct s1 {
 // OPQ-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.bidi_indexable", align 8
 // OPQ-NEXT:    store ptr [[P]], ptr [[P_ADDR]], align 8
 // OPQ-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[P_ADDR]], align 8
-// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds [[STRUCT_S1:%.*]], ptr [[TMP0]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 4
 // OPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds i8, ptr [[TMP1]], i64 1
-// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    store ptr [[TMP1]], ptr [[TMP3]], align 8
-// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    store ptr [[TMP2]], ptr [[TMP4]], align 8
-// OPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// OPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // OPQ-NEXT:    store ptr [[TMP1]], ptr [[TMP5]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // OPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// OPQ-NEXT:    [[TMP6:%.*]] = icmp ne ptr [[WIDE_PTR_PTR]], null, !annotation [[META1:![0-9]+]]
-// OPQ-NEXT:    br i1 [[TMP6]], label %[[BOUNDSCHECK_NOTNULL:.*]], label %[[BOUNDSCHECK_NULL:.*]], !annotation [[META1]]
+// OPQ-NEXT:    [[TMP6:%.*]] = icmp ne ptr [[WIDE_PTR_PTR]], null, !annotation [[META4:![0-9]+]]
+// OPQ-NEXT:    br i1 [[TMP6]], label %[[BOUNDSCHECK_NOTNULL:.*]], label %[[BOUNDSCHECK_NULL:.*]], !annotation [[META4]]
 // OPQ:       [[BOUNDSCHECK_NOTNULL]]:
-// OPQ-NEXT:    [[TMP7:%.*]] = icmp ult ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_UB]], !annotation [[META2:![0-9]+]]
-// OPQ-NEXT:    br i1 [[TMP7]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META2]]
+// OPQ-NEXT:    [[TMP7:%.*]] = icmp ult ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_UB]], !annotation [[META5:![0-9]+]]
+// OPQ-NEXT:    br i1 [[TMP7]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META5]]
 // OPQ:       [[TRAP]]:
-// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3:[0-9]+]], !annotation [[META2]]
-// OPQ-NEXT:    unreachable, !annotation [[META2]]
+// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3:[0-9]+]], !annotation [[META5]]
+// OPQ-NEXT:    unreachable, !annotation [[META5]]
 // OPQ:       [[CONT]]:
-// OPQ-NEXT:    [[TMP8:%.*]] = icmp uge ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_LB]], !annotation [[META4:![0-9]+]]
-// OPQ-NEXT:    br i1 [[TMP8]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META4]]
+// OPQ-NEXT:    [[TMP8:%.*]] = icmp uge ptr [[WIDE_PTR_PTR]], [[WIDE_PTR_LB]], !annotation [[META7:![0-9]+]]
+// OPQ-NEXT:    br i1 [[TMP8]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META7]]
 // OPQ:       [[TRAP1]]:
-// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META4]]
-// OPQ-NEXT:    unreachable, !annotation [[META4]]
+// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META7]]
+// OPQ-NEXT:    unreachable, !annotation [[META7]]
 // OPQ:       [[CONT2]]:
 // OPQ-NEXT:    br label %[[BOUNDSCHECK_NULL]]
 // OPQ:       [[BOUNDSCHECK_NULL]]:
@@ -96,7 +96,7 @@ _Bool *f1(struct s1 *p) {
 }
 
 // NOPQ-LABEL: define dso_local i1 @f2(
-// NOPQ-SAME: ptr nofree noundef align 8 dead_on_return dereferenceable(24) [[P:%.*]], i32 noundef [[I:%.*]]) #[[ATTR0]] {
+// NOPQ-SAME: ptr nofreeobj noundef align 8 dead_on_return dereferenceable(24) [[P:%.*]], i32 noundef [[I:%.*]]) #[[ATTR0]] {
 // NOPQ-NEXT:  [[ENTRY:.*:]]
 // NOPQ-NEXT:    [[P_INDIRECT_ADDR:%.*]] = alloca ptr, align 8
 // NOPQ-NEXT:    [[I_ADDR:%.*]] = alloca i32, align 4
@@ -104,33 +104,33 @@ _Bool *f1(struct s1 *p) {
 // NOPQ-NEXT:    store ptr [[P]], ptr [[P_INDIRECT_ADDR]], align 8
 // NOPQ-NEXT:    store i32 [[I]], ptr [[I_ADDR]], align 4
 // NOPQ-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 8 [[AGG_TEMP]], ptr align 8 [[P]], i64 24, i1 false)
-// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
 // NOPQ-NEXT:    [[TMP0:%.*]] = load i32, ptr [[I_ADDR]], align 4
 // NOPQ-NEXT:    [[IDXPROM:%.*]] = sext i32 [[TMP0]] to i64
 // NOPQ-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 [[IDXPROM]]
-// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // NOPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// NOPQ-NEXT:    [[TMP1:%.*]] = icmp ult ptr [[ARRAYIDX]], [[WIDE_PTR_UB]], !annotation [[META2]]
-// NOPQ-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META2]]
+// NOPQ-NEXT:    [[TMP1:%.*]] = icmp ult ptr [[ARRAYIDX]], [[WIDE_PTR_UB]], !annotation [[META5]]
+// NOPQ-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META5]]
 // NOPQ:       [[TRAP]]:
-// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META2]]
-// NOPQ-NEXT:    unreachable, !annotation [[META2]]
+// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META5]]
+// NOPQ-NEXT:    unreachable, !annotation [[META5]]
 // NOPQ:       [[CONT]]:
-// NOPQ-NEXT:    [[TMP2:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], !annotation [[META4]]
-// NOPQ-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META4]]
+// NOPQ-NEXT:    [[TMP2:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], !annotation [[META7]]
+// NOPQ-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META7]]
 // NOPQ:       [[TRAP1]]:
-// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META4]]
-// NOPQ-NEXT:    unreachable, !annotation [[META4]]
+// NOPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META7]]
+// NOPQ-NEXT:    unreachable, !annotation [[META7]]
 // NOPQ:       [[CONT2]]:
 // NOPQ-NEXT:    [[TMP3:%.*]] = load i8, ptr [[ARRAYIDX]], align 1
 // NOPQ-NEXT:    [[LOADEDV:%.*]] = icmp ne i8 [[TMP3]], 0
 // NOPQ-NEXT:    ret i1 [[LOADEDV]]
 //
 // OPQ-LABEL: define dso_local i1 @f2(
-// OPQ-SAME: ptr nofree noundef align 8 dead_on_return dereferenceable(24) [[P:%.*]], i32 noundef [[I:%.*]]) #[[ATTR0]] {
+// OPQ-SAME: ptr nofreeobj noundef align 8 dead_on_return dereferenceable(24) [[P:%.*]], i32 noundef [[I:%.*]]) #[[ATTR0]] {
 // OPQ-NEXT:  [[ENTRY:.*:]]
 // OPQ-NEXT:    [[P_INDIRECT_ADDR:%.*]] = alloca ptr, align 8
 // OPQ-NEXT:    [[I_ADDR:%.*]] = alloca i32, align 4
@@ -138,26 +138,26 @@ _Bool *f1(struct s1 *p) {
 // OPQ-NEXT:    store ptr [[P]], ptr [[P_INDIRECT_ADDR]], align 8
 // OPQ-NEXT:    store i32 [[I]], ptr [[I_ADDR]], align 4
 // OPQ-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 8 [[AGG_TEMP]], ptr align 8 [[P]], i64 24, i1 false)
-// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
 // OPQ-NEXT:    [[TMP0:%.*]] = load i32, ptr [[I_ADDR]], align 4
 // OPQ-NEXT:    [[IDXPROM:%.*]] = sext i32 [[TMP0]] to i64
 // OPQ-NEXT:    [[ARRAYIDX:%.*]] = getelementptr i8, ptr [[WIDE_PTR_PTR]], i64 [[IDXPROM]]
-// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_TEMP]], i32 0, i32 2
+// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // OPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// OPQ-NEXT:    [[TMP1:%.*]] = icmp ult ptr [[ARRAYIDX]], [[WIDE_PTR_UB]], !annotation [[META2]]
-// OPQ-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META2]]
+// OPQ-NEXT:    [[TMP1:%.*]] = icmp ult ptr [[ARRAYIDX]], [[WIDE_PTR_UB]], !annotation [[META5]]
+// OPQ-NEXT:    br i1 [[TMP1]], label %[[CONT:.*]], label %[[TRAP:.*]], {{!prof ![0-9]+}}, !annotation [[META5]]
 // OPQ:       [[TRAP]]:
-// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META2]]
-// OPQ-NEXT:    unreachable, !annotation [[META2]]
+// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META5]]
+// OPQ-NEXT:    unreachable, !annotation [[META5]]
 // OPQ:       [[CONT]]:
-// OPQ-NEXT:    [[TMP2:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], !annotation [[META4]]
-// OPQ-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META4]]
+// OPQ-NEXT:    [[TMP2:%.*]] = icmp uge ptr [[ARRAYIDX]], [[WIDE_PTR_LB]], !annotation [[META7]]
+// OPQ-NEXT:    br i1 [[TMP2]], label %[[CONT2:.*]], label %[[TRAP1:.*]], {{!prof ![0-9]+}}, !annotation [[META7]]
 // OPQ:       [[TRAP1]]:
-// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META4]]
-// OPQ-NEXT:    unreachable, !annotation [[META4]]
+// OPQ-NEXT:    call void @llvm.ubsantrap(i8 25) #[[ATTR3]], !annotation [[META7]]
+// OPQ-NEXT:    unreachable, !annotation [[META7]]
 // OPQ:       [[CONT2]]:
 // OPQ-NEXT:    [[TMP3:%.*]] = load i8, ptr [[ARRAYIDX]], align 1
 // OPQ-NEXT:    [[LOADEDV:%.*]] = icmp ne i8 [[TMP3]], 0
@@ -179,23 +179,23 @@ _Bool f2(_Bool *__bidi_indexable p, int i) {
 // NOPQ-NEXT:    [[TMP1:%.*]] = load i32, ptr [[SIZE_ADDR]], align 4
 // NOPQ-NEXT:    [[CONV:%.*]] = zext i32 [[TMP1]] to i64
 // NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr i8, ptr [[TMP0]], i64 [[CONV]]
-// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    store ptr [[TMP2]], ptr [[TMP4]], align 8
-// NOPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 2
+// NOPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // NOPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP5]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 2
+// NOPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // NOPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// NOPQ-NEXT:    [[TMP6:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP6:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 0
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP6]], align 8
-// NOPQ-NEXT:    [[TMP7:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP7:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 8
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_UB]], ptr [[TMP7]], align 8
-// NOPQ-NEXT:    [[TMP8:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 2
+// NOPQ-NEXT:    [[TMP8:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 16
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_LB]], ptr [[TMP8]], align 8
 // NOPQ-NEXT:    ret void
 //
@@ -211,23 +211,23 @@ _Bool f2(_Bool *__bidi_indexable p, int i) {
 // OPQ-NEXT:    [[TMP1:%.*]] = load i32, ptr [[SIZE_ADDR]], align 4
 // OPQ-NEXT:    [[CONV:%.*]] = zext i32 [[TMP1]] to i64
 // OPQ-NEXT:    [[TMP2:%.*]] = getelementptr i8, ptr [[TMP0]], i64 [[CONV]]
-// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    store ptr [[TMP2]], ptr [[TMP4]], align 8
-// OPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 2
+// OPQ-NEXT:    [[TMP5:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // OPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP5]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable.0", ptr [[AGG_TEMP]], i32 0, i32 2
+// OPQ-NEXT:    [[WIDE_PTR_LB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 16
 // OPQ-NEXT:    [[WIDE_PTR_LB:%.*]] = load ptr, ptr [[WIDE_PTR_LB_ADDR]], align 8
-// OPQ-NEXT:    [[TMP6:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP6:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 0
 // OPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP6]], align 8
-// OPQ-NEXT:    [[TMP7:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP7:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 8
 // OPQ-NEXT:    store ptr [[WIDE_PTR_UB]], ptr [[TMP7]], align 8
-// OPQ-NEXT:    [[TMP8:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 2
+// OPQ-NEXT:    [[TMP8:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 16
 // OPQ-NEXT:    store ptr [[WIDE_PTR_LB]], ptr [[TMP8]], align 8
 // OPQ-NEXT:    ret void
 //
@@ -258,9 +258,9 @@ _Bool *__bidi_indexable f3(_Bool *p, unsigned size) {
 // NOPQ:       [[TERMINATED_BY_LOOP_END]]:
 // NOPQ-NEXT:    [[TMP2:%.*]] = load i64, ptr [[TERMINATED_BY_LEN]], align 8
 // NOPQ-NEXT:    [[TERMINATED_BY_UPPER:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 [[TMP2]]
-// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[RETVAL]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[RETVAL]], i64 0
 // NOPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[RETVAL]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[RETVAL]], i64 8
 // NOPQ-NEXT:    store ptr [[TERMINATED_BY_UPPER]], ptr [[TMP4]], align 8
 // NOPQ-NEXT:    [[TMP5:%.*]] = load [2 x i64], ptr [[RETVAL]], align 8
 // NOPQ-NEXT:    ret [2 x i64] [[TMP5]]
@@ -288,9 +288,9 @@ _Bool *__bidi_indexable f3(_Bool *p, unsigned size) {
 // OPQ:       [[TERMINATED_BY_LOOP_END]]:
 // OPQ-NEXT:    [[TMP2:%.*]] = load i64, ptr [[TERMINATED_BY_LEN]], align 8
 // OPQ-NEXT:    [[TERMINATED_BY_UPPER:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 [[TMP2]]
-// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[RETVAL]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[RETVAL]], i64 0
 // OPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
-// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[RETVAL]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP4:%.*]] = getelementptr inbounds nuw i8, ptr [[RETVAL]], i64 8
 // OPQ-NEXT:    store ptr [[TERMINATED_BY_UPPER]], ptr [[TMP4]], align 8
 // OPQ-NEXT:    [[TMP5:%.*]] = load [2 x i64], ptr [[RETVAL]], align 8
 // OPQ-NEXT:    ret [2 x i64] [[TMP5]]
@@ -307,11 +307,11 @@ _Bool *__indexable f4(_Bool *__null_terminated p) {
 // NOPQ-NEXT:    store ptr [[P]], ptr [[P_ADDR]], align 8
 // NOPQ-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[P_ADDR]], align 8
 // NOPQ-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 1
-// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 0
 // NOPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 8
 // NOPQ-NEXT:    store ptr [[UPPER]], ptr [[TMP2]], align 8
-// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 2
+// NOPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 16
 // NOPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
 // NOPQ-NEXT:    ret void
 //
@@ -323,11 +323,11 @@ _Bool *__indexable f4(_Bool *__null_terminated p) {
 // OPQ-NEXT:    store ptr [[P]], ptr [[P_ADDR]], align 8
 // OPQ-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[P_ADDR]], align 8
 // OPQ-NEXT:    [[UPPER:%.*]] = getelementptr inbounds i8, ptr [[TMP0]], i64 1
-// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 0
 // OPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP1]], align 8
-// OPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 8
 // OPQ-NEXT:    store ptr [[UPPER]], ptr [[TMP2]], align 8
-// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[L]], i32 0, i32 2
+// OPQ-NEXT:    [[TMP3:%.*]] = getelementptr inbounds nuw i8, ptr [[L]], i64 16
 // OPQ-NEXT:    store ptr [[TMP0]], ptr [[TMP3]], align 8
 // OPQ-NEXT:    ret void
 //
@@ -343,15 +343,15 @@ void f5(_Bool *p) {
 // NOPQ-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.indexable", align 8
 // NOPQ-NEXT:    store [2 x i64] [[P_COERCE]], ptr [[P]], align 8
 // NOPQ-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 8 [[AGG_TEMP]], ptr align 8 [[P]], i64 16, i1 false)
-// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// NOPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // NOPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// NOPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // NOPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// NOPQ-NEXT:    [[TMP0:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 0
+// NOPQ-NEXT:    [[TMP0:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 0
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP0]], align 8
-// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 1
+// NOPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 8
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_UB]], ptr [[TMP1]], align 8
-// NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 2
+// NOPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 16
 // NOPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP2]], align 8
 // NOPQ-NEXT:    ret void
 //
@@ -362,15 +362,15 @@ void f5(_Bool *p) {
 // OPQ-NEXT:    [[AGG_TEMP:%.*]] = alloca %"__bounds_safety::wide_ptr.indexable", align 8
 // OPQ-NEXT:    store [2 x i64] [[P_COERCE]], ptr [[P]], align 8
 // OPQ-NEXT:    call void @llvm.memcpy.p0.p0.i64(ptr align 8 [[AGG_TEMP]], ptr align 8 [[P]], i64 16, i1 false)
-// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[AGG_TEMP]], i32 0, i32 0
+// OPQ-NEXT:    [[WIDE_PTR_PTR_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 0
 // OPQ-NEXT:    [[WIDE_PTR_PTR:%.*]] = load ptr, ptr [[WIDE_PTR_PTR_ADDR]], align 8
-// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.indexable", ptr [[AGG_TEMP]], i32 0, i32 1
+// OPQ-NEXT:    [[WIDE_PTR_UB_ADDR:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_TEMP]], i64 8
 // OPQ-NEXT:    [[WIDE_PTR_UB:%.*]] = load ptr, ptr [[WIDE_PTR_UB_ADDR]], align 8
-// OPQ-NEXT:    [[TMP0:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 0
+// OPQ-NEXT:    [[TMP0:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 0
 // OPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP0]], align 8
-// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 1
+// OPQ-NEXT:    [[TMP1:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 8
 // OPQ-NEXT:    store ptr [[WIDE_PTR_UB]], ptr [[TMP1]], align 8
-// OPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw %"__bounds_safety::wide_ptr.bidi_indexable", ptr [[AGG_RESULT]], i32 0, i32 2
+// OPQ-NEXT:    [[TMP2:%.*]] = getelementptr inbounds nuw i8, ptr [[AGG_RESULT]], i64 16
 // OPQ-NEXT:    store ptr [[WIDE_PTR_PTR]], ptr [[TMP2]], align 8
 // OPQ-NEXT:    ret void
 //
@@ -379,11 +379,11 @@ _Bool *__bidi_indexable f6(_Bool *__indexable p) {
 }
 
 //.
-// NOPQ: [[META1]] = !{!"bounds-safety-check-ptr-neq-null"}
-// NOPQ: [[META2]] = !{!"bounds-safety-check-ptr-lt-upper-bound"}
-// NOPQ: [[META4]] = !{!"bounds-safety-check-ptr-ge-lower-bound"}
+// NOPQ: [[META4]] = !{!"bounds-safety-check-ptr-neq-null"}
+// NOPQ: [[META5]] = !{!"bounds-safety-check-ptr-lt-upper-bound"}
+// NOPQ: [[META7]] = !{!"bounds-safety-check-ptr-ge-lower-bound"}
 //.
-// OPQ: [[META1]] = !{!"bounds-safety-check-ptr-neq-null"}
-// OPQ: [[META2]] = !{!"bounds-safety-check-ptr-lt-upper-bound"}
-// OPQ: [[META4]] = !{!"bounds-safety-check-ptr-ge-lower-bound"}
+// OPQ: [[META4]] = !{!"bounds-safety-check-ptr-neq-null"}
+// OPQ: [[META5]] = !{!"bounds-safety-check-ptr-lt-upper-bound"}
+// OPQ: [[META7]] = !{!"bounds-safety-check-ptr-ge-lower-bound"}
 //.

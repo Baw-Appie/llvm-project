@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import Optional
 from packaging import version
 import contextlib
@@ -13,6 +13,7 @@ import locale
 import os
 import platform
 import re
+import socket
 import sys
 import tempfile
 import subprocess
@@ -81,8 +82,10 @@ def _check_expected_version(comparison, expected, actual):
     return op_lookup[comparison](version.parse(actual), version.parse(expected))
 
 
+# xcrun can be very slow and the SDK version is stable during a test run.
+@lru_cache(maxsize=None)
 def _get_macos_sdk_version() -> str | None:
-    """ Returns the current macOS SDK version or None if this system doesn't
+    """Returns the current macOS SDK version or None if this system doesn't
     use a macOS SDK."""
     if platform.mac_ver()[0] == "":
         return None
@@ -249,6 +252,7 @@ def _xfailForVariant(variant_name, expected_fn, bugnumber=None):
         bugnumber: Optional bug reference or the decorated function itself
             (when the decorator is used without parentheses).
     """
+
     def expectedFailure_impl(func):
         if isinstance(func, type) and issubclass(func, unittest.TestCase):
             raise Exception("Decorator can only be used to decorate a test method")
@@ -293,6 +297,7 @@ def _skipForVariant(variant_name, expected_fn, bugnumber=None):
         bugnumber: Optional bug reference or the decorated function itself
             (when the decorator is used without parentheses).
     """
+
     def skipImpl(func):
         if isinstance(func, type) and issubclass(func, unittest.TestCase):
             raise Exception("Decorator can only be used to decorate a test method")
@@ -338,6 +343,7 @@ def _decorateTest(
     archs=None,
     triple=None,
     debug_info=None,
+    clike_typesystem=None,
     swig_version=None,
     py_version=None,
     macos_version=None,
@@ -385,6 +391,15 @@ def _decorateTest(
         )
         skip_for_swift_module_importer = _match_decorator_property(
             swift_module_importer, actual_variants.get("swift_module_importer")
+        )
+        typesystem_clike_variant = actual_variants.get("typesystem_clike")
+        clike_typesystem_enabled = (
+            typesystem_clike_variant == "clike"
+            if typesystem_clike_variant is not None
+            else None
+        )
+        skip_for_clike_typesystem = _match_decorator_property(
+            clike_typesystem, clike_typesystem_enabled
         )
         skip_for_triple = _match_decorator_property(
             triple, lldb.selected_platform.GetTriple()
@@ -439,6 +454,7 @@ def _decorateTest(
             (archs, skip_for_arch, "architecture"),
             (debug_info, skip_for_debug_info, "debug info format"),
             (swift_module_importer, skip_for_swift_module_importer, "swift variant"),
+            (clike_typesystem, skip_for_clike_typesystem, "TypeSystemClike"),
             (triple, skip_for_triple, "target triple"),
             (swig_version, skip_for_swig_version, "swig version"),
             (py_version, skip_for_py_version, "python version"),
@@ -476,12 +492,16 @@ def _decorateTest(
             return _skipForVariant("swift_module_importer", fn, bugnumber)
         if debug_info:
             return _skipForVariant("debug_info", fn, bugnumber)
+        if clike_typesystem is not None:
+            return _skipForVariant("typesystem_clike", fn, bugnumber)
         return skipTestIfFn(fn, bugnumber)
     elif mode == DecorateMode.Xfail:
         if swift_module_importer:
             return _xfailForVariant("swift_module_importer", fn, bugnumber)
         if debug_info:
             return _xfailForVariant("debug_info", fn, bugnumber)
+        if clike_typesystem is not None:
+            return _xfailForVariant("typesystem_clike", fn, bugnumber)
         return expectedFailureIf(fn(), bugnumber)
     else:
         return None
@@ -504,6 +524,7 @@ def expectedFailureAll(
     archs=None,
     triple=None,
     debug_info=None,
+    clike_typesystem=None,
     swig_version=None,
     py_version=None,
     macos_version=None,
@@ -524,6 +545,7 @@ def expectedFailureAll(
         archs=archs,
         triple=triple,
         debug_info=debug_info,
+        clike_typesystem=clike_typesystem,
         swig_version=swig_version,
         py_version=py_version,
         macos_version=macos_version,
@@ -551,6 +573,7 @@ def skipIf(
     archs=None,
     triple=None,
     debug_info=None,
+    clike_typesystem=None,
     swig_version=None,
     py_version=None,
     macos_version=None,
@@ -571,6 +594,7 @@ def skipIf(
         archs=archs,
         triple=triple,
         debug_info=debug_info,
+        clike_typesystem=clike_typesystem,
         swig_version=swig_version,
         py_version=py_version,
         macos_version=macos_version,
@@ -810,29 +834,28 @@ def _usingLLDBServerOnWindows():
     in-process Win32 ``windows`` process plugin.
 
     The choice is controlled by the ``LLDB_USE_LLDB_SERVER`` environment
-    variable: unset/off selects the default in-process plugin, on selects
-    the gdb-remote path through ``lldb-server``.
+    variable: off selects the in-process plugin, on selects the gdb-remote
+    path through ``lldb-server``. Like ProcessWindows, lldb-server is used when
+    the variable is unset.
     """
-    return os.environ.get("LLDB_USE_LLDB_SERVER", "on").lower() in (
-        "on",
-        "yes",
-        "1",
-        "true",
-    )
+    use_lldb_server = os.environ.get("LLDB_USE_LLDB_SERVER")
+    if use_lldb_server is None:
+        return True
+    return use_lldb_server.lower() in ("on", "yes", "1", "true")
 
 
-def expectedFailureWindowsAndLLDBServer(bugnumber=None):
+def expectedFailureWindowsAndLLDBServer(bugnumber=None, archs=None):
     """Mark a test as xfail on Windows when driving lldb-server."""
     if not _usingLLDBServerOnWindows():
         return lambda func: func
-    return expectedFailureOS(["windows"], bugnumber)
+    return expectedFailureOS(["windows"], bugnumber, archs=archs)
 
 
-def expectedFailureWindowsAndNoLLDBServer(bugnumber=None):
+def expectedFailureWindowsAndNoLLDBServer(bugnumber=None, archs=None):
     """Mark a test as xfail on Windows when using the in-process plugin."""
     if _usingLLDBServerOnWindows():
         return lambda func: func
-    return expectedFailureOS(["windows"], bugnumber)
+    return expectedFailureOS(["windows"], bugnumber, archs=archs)
 
 
 # TODO: This decorator does not do anything. Remove it.
@@ -1075,11 +1098,11 @@ def skipIfWindows(func=None, windows_version=None):
     return decorator
 
 
-def skipIfWindowsAndLLDBServer(func):
+def skipIfWindowsAndLLDBServer(bugnumber=None, archs=None):
     """Skip tests on Windows when driving lldb-server."""
     if not _usingLLDBServerOnWindows():
-        return func
-    return skipIfPlatform(["windows"])(func)
+        return lambda func: func
+    return skipIf(oslist=["windows"], bugnumber=bugnumber, archs=archs)
 
 
 def skipIfWindowsAndNoLLDBServer(func):
@@ -1178,9 +1201,11 @@ def swiftTest(func):
             "skipping Swift test because only Darwin, Linux and Windows are supported OSes"
         )(func)
 
+    # Likewise, whether LLDB has the Swift plugin is fixed for the whole run.
+    if not _get_bool_config("swift", fail_value=False):
+        return unittest.skip("Swift plugin not enabled")(func)
+
     def is_not_swift_compatible(self):
-        if not _get_bool_config("swift", fail_value=False):
-            return "Swift plugin not enabled"
         if self.getDebugInfo() == "gmodules":
             return "skipping (gmodules only makes sense for clang tests)"
         if "i386" == self.getArchitecture():
@@ -1189,6 +1214,62 @@ def swiftTest(func):
         return None
 
     return skipTestIfFn(is_not_swift_compatible)(func)
+
+
+def swiftClangImporterTest(func):
+    """Decorate the item as a Swift test that uses Clang modules.
+
+    In addition to the swiftTest variants, these tests run with the
+    ClangImporter disabled, so that LLDB imports Clang types from DWARF.
+    """
+
+    func.__swift_clang_importer_test__ = True
+    return swiftTest(func)
+
+
+def requiresSwiftPlugin(min_apple_os_version=None):
+    """Mark a test that can only pass when LLDB has the Swift language plugin.
+
+    More and more of Foundation is implemented in Swift, so its values are
+    increasingly backed by native Swift types that only the Swift language
+    plugin knows how to format. A test exercising such a value passes when LLDB
+    is built with Swift support and is expected to fail otherwise.
+
+    Starting with macOS/iOS/... 26.0 all Apple OS share a common
+    version number, so ``min_apple_os_version`` describes the release
+    in which a value moved to Swift. Older OS versions, non-Apple
+    targets, and any build that has the Swift plugin are expected to
+    pass. When ``min_apple_os_version`` is omitted the plugin is
+    required on every Apple OS.
+    """
+
+    def decorate(func):
+        # An LLDB built with the Swift plugin satisfies the requirement.
+        if _get_bool_config("swift", fail_value=False):
+            return func
+
+        # Otherwise the test is expected to fail, but only on Apple targets
+        # that are new enough to have moved the value to Swift.
+        apple_oslist = lldbplatformutil.getDarwinOSTriples() + ["xros", "xrsimulator"]
+        expected = _match_decorator_property(
+            apple_oslist, lldbplatformutil.getPlatform()
+        )
+        if expected and min_apple_os_version is not None:
+            target = lldb.selected_platform
+            actual = "%d.%d" % (
+                target.GetOSMajorVersion(),
+                target.GetOSMinorVersion(),
+            )
+            expected = _check_expected_version(">=", str(min_apple_os_version), actual)
+
+        return expectedFailureIf(expected)(func)
+
+    # Support bare usage (@requiresSwiftPlugin) in addition to the parenthesized
+    # form (@requiresSwiftPlugin(min_apple_os_version=...)).
+    if callable(min_apple_os_version):
+        func, min_apple_os_version = min_apple_os_version, None
+        return decorate(func)
+    return decorate
 
 def skipEmbeddedSwift(func):
     """Skip a test that ought to work in embedded Swift but currently doesn't.
@@ -1344,11 +1425,34 @@ def requireDarwin(func):
     return requirePlatform(lldbplatform.translate(lldbplatform.darwin_all))(func)
 
 
+def requireMacOS(func):
+    """Mark the item as inherently macOS-only, as opposed to other Darwin
+    platforms (iOS, tvOS, watchOS, ...). Non-macOS targets report
+    UNSUPPORTED."""
+    return requirePlatform(["macosx"])(func)
+
+
 def requireNotDarwin(reason: str):
     """Mark the item as inherently inapplicable to Darwin targets."""
     return requireNotPlatform(
         lldbplatform.translate(lldbplatform.darwin_all), reason=reason
     )
+
+
+def requireObjCFoundation(func):
+    """Mark the item as inherently Foundation-only.
+
+    Platforms which only have FoundationEssentials (Linux and Windows) cannot run these tests.
+
+    This is an alias for requireDarwin.
+    """
+    return requireDarwin(func)
+
+
+def requireSwiftObjCInterop(func):
+    """Mark the item as inherently ObjC-only. This is an alias for
+    requireDarwin."""
+    return requireDarwin(func)
 
 
 def requireLinux(func):
@@ -1392,6 +1496,11 @@ def requireMacOS(func):
     platforms (iOS, tvOS, watchOS, ...).
     """
     return requirePlatform(["macosx"])(func)
+
+
+def requireTSAN(func):
+    """Mark the item as requiring a platform which has TSAN."""
+    return requirePOSIX(func)
 
 
 def requireSignals(func):
@@ -1439,6 +1548,48 @@ def requireThreadSupport(func):
         # other WASI targets (e.g. wasip1, wasip2) do not.
         platform.startswith("wasi") and not platform.endswith("threads"),
         UnsupportedReason(f"threads are not supported on {platform}"),
+    )(func)
+
+
+@lru_cache(maxsize=None)
+def _socketPermissionError() -> Optional[str]:
+    """Probe whether the host lets us open a listening socket.
+    Returns None if it does, otherwise a description of why it doesn't.
+    """
+
+    family = socket.AF_INET
+    addr = ("localhost", 0)
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(addr)
+            sock.listen(1)
+    except OSError as e:
+        return f"host does not permit opening a listening socket: {e}"
+    return None
+
+
+def requireSocketPermission(func):
+    """Mark the item as requiring permission to open a listening socket."""
+    error = _socketPermissionError()
+    return unittest.skipIf(error is not None, UnsupportedReason(error or ""))(func)
+
+
+def requireClang(func):
+    """Mark the item as inherently Clang-only (Clang-specific debug info,
+    diagnostics, or command-line flags)."""
+    compiler = os.path.basename(lldbplatformutil.getCompiler())
+    return unittest.skipUnless(
+        compiler.startswith("clang"), UnsupportedReason("requires clang")
+    )(func)
+
+
+def requireMinidumpSave(func):
+    """Mark the item as requiring the ability to save a Minidump file. Which
+    is not implemented for all architectures."""
+    arch = lldbplatformutil.getArchitecture()
+    return unittest.skipUnless(
+        arch in ["aarch64", "x86_64", "arm64", "arm64e"],
+        UnsupportedReason(f"Minidump saving is not implemented for {arch}"),
     )(func)
 
 
@@ -1541,19 +1692,6 @@ def skipUnlessHasCallSiteInfo(func):
     return skipTestIfFn(is_compiler_clang_with_call_site_info)(func)
 
 
-def skipUnlessCompilerIsClang(func):
-    """Decorate the item to skip test unless the compiler is clang."""
-
-    def is_compiler_clang():
-        compiler_path = lldbplatformutil.getCompiler()
-        compiler = os.path.basename(compiler_path)
-        if not compiler.startswith("clang"):
-            return "Test requires clang as compiler"
-        return None
-
-    return skipTestIfFn(is_compiler_clang)(func)
-
-
 def skipUnlessMSVC(func):
     """Decorate the item to skip test unless msvc is available."""
 
@@ -1626,7 +1764,9 @@ def skipUnlessUndefinedBehaviorSanitizer(func):
                 return "No llvm-nm or nm binary."
 
             # Check that we actually see ubsan instrumentation in the binary.
-            nm_output = subprocess.check_output([nm_bin, outputf.path], text=True)
+            nm_output = subprocess.check_output(
+                [nm_bin, outputf.path], stderr=subprocess.PIPE, text=True
+            )
             if "__ubsan_handle_divrem_overflow" not in nm_output:
                 return "Division by zero instrumentation is missing"
 
@@ -1638,6 +1778,12 @@ def skipUnlessUndefinedBehaviorSanitizer(func):
 def is_running_under_asan():
     if "ASAN_OPTIONS" in os.environ:
         return "ASAN unsupported"
+    return None
+
+
+def is_running_under_tsan():
+    if "TSAN_OPTIONS" in os.environ:
+        return "TSAN unsupported"
     return None
 
 
@@ -1735,6 +1881,11 @@ def skipIfAsan(func):
     return skipTestIfFn(is_running_under_asan)(func)
 
 
+def skipIfTsan(func):
+    """Skip this test if the environment is set up to run LLDB *itself* under TSAN."""
+    return skipTestIfFn(is_running_under_tsan)(func)
+
+
 def skipUnlessAArch64MTELinuxCompiler(func):
     """Decorate the item to skip test unless MTE is supported by the test compiler."""
 
@@ -1798,10 +1949,6 @@ def skipIfCurlSupportMissing(func):
 
 def skipIfCursesSupportMissing(func):
     return _get_bool_config_skip_if_decorator("curses")(func)
-
-
-def skipIfXmlSupportMissing(func):
-    return _get_bool_config_skip_if_decorator("xml")(func)
 
 
 def skipIfEditlineSupportMissing(func):
@@ -1890,6 +2037,41 @@ def skipUnlessArm64eSupported(func):
     return skipTestIfFn(can_build_and_run_arm64e)(func)
 
 
+@lru_cache(maxsize=None)
+def _swiftArm64eError() -> Optional[str]:
+    # The Swift libraries of the toolchain may lack an arm64e slice, which
+    # fails the link with undefined Swift runtime symbols.
+    swiftc = configuration.swiftCompiler or swift.getSwiftCompiler()
+    triple = configuration.triple.replace("arm64-", "arm64e-")
+    sdk = os.environ.get("SDKROOT")
+    if not sdk:
+        sdk = subprocess.check_output(
+            ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
+        ).strip()
+    with temp_file.OnDiskTempFile() as ctx:
+        cmd = [swiftc, "-target", triple, "-sdk", sdk, "-o", ctx.path, "-"]
+        try:
+            subprocess.run(
+                cmd,
+                input=b"import Foundation\nprint(1)\n",
+                capture_output=True,
+                check=True,
+            )
+        except (subprocess.CalledProcessError, OSError):
+            return "Swift cannot build arm64e programs"
+    return None
+
+
+def skipUnlessSwiftArm64eSupported(func):
+    """Decorate the item to skip test unless Swift can build arm64e programs."""
+
+    # skipTestIfFn cannot inspect the signature of an lru_cache wrapper.
+    def can_build_swift_arm64e():
+        return _swiftArm64eError()
+
+    return skipTestIfFn(can_build_swift_arm64e)(func)
+
+
 def skipUnlessPackageAvailable(name):
     """Skip the test case if the named package is not available on the system."""
     available = True
@@ -1914,3 +2096,14 @@ def skipUnlessTargetIsHost(func):
         return None
 
     return skipTestIfFn(check_arch_match)(func)
+
+
+def requiresFortranCompiler(func):
+    """Skip the test case if a Fortran compiler is not available."""
+
+    def check_for_fortran_compiler():
+        if not getattr(configuration, "fortran_compiler", None):
+            return "Requires Fortran compiler"
+        return None
+
+    return skipTestIfFn(check_for_fortran_compiler)(func)

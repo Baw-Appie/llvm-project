@@ -15,6 +15,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "IPOOptions.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/TypeMetadataUtils.h"
@@ -24,7 +26,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Utils/CtorUtils.h"
 #include "llvm/Transforms/Utils/GlobalStatus.h"
@@ -61,10 +62,6 @@ INITIALIZE_PASS(GlobalDCELegacyPass, "globaldce", "Dead Global Elimination",
 // Public interface to the GlobalDCEPass.
 ModulePass *llvm::createGlobalDCEPass() { return new GlobalDCELegacyPass(); }
 
-static cl::opt<bool>
-    ClEnableVFE("enable-vfe", cl::Hidden, cl::init(true),
-                cl::desc("Enable virtual function elimination"));
-
 STATISTIC(NumAliases  , "Number of global aliases removed");
 STATISTIC(NumFunctions, "Number of functions removed");
 STATISTIC(NumIFuncs,    "Number of indirect functions removed");
@@ -78,7 +75,7 @@ static bool isEmptyFunction(Function *F) {
     return false;
   BasicBlock &Entry = F->getEntryBlock();
   for (auto &I : Entry) {
-    if (I.isDebugOrPseudoInst())
+    if (isa<PseudoProbeInst>(I))
       continue;
     if (auto *RI = dyn_cast<ReturnInst>(&I))
       return !RI->getReturnValue();
@@ -158,6 +155,29 @@ void GlobalDCEPass::PropagateLivenessInGlobalValues() {
     GlobalValue *LGV = NewLiveGVs.pop_back_val();
     for (auto *GVD : GVDependencies[LGV])
       MarkLive(*GVD, &NewLiveGVs);
+
+    // A virtual call keeps a virtual function alive only if the vtable it is
+    // loaded from is alive too. If the vtable is not live, defer the function:
+    // the vtable may become live later.
+    if (auto *F = dyn_cast<Function>(LGV)) {
+      if (auto It = VFuncDependencies.find(F); It != VFuncDependencies.end()) {
+        for (auto [VTable, VFunc] : It->second) {
+          if (AliveGlobals.contains(VTable))
+            MarkLive(*VFunc, &NewLiveGVs);
+          else
+            PendingVFuncs[VTable].push_back(VFunc);
+        }
+      }
+    }
+
+    // If LGV is a vtable that became alive later, mark its deferred functions
+    // live.
+    if (auto *VT = dyn_cast<GlobalVariable>(LGV)) {
+      if (auto It = PendingVFuncs.find(VT); It != PendingVFuncs.end()) {
+        for (auto *VFunc : It->second)
+          MarkLive(*VFunc, &NewLiveGVs);
+      }
+    }
   }
 }
 
@@ -252,16 +272,20 @@ void GlobalDCEPass::ScanVTables(Module &M) {
 
 void GlobalDCEPass::ScanVTableLoad(Function *Caller, Metadata *TypeId,
                                    uint64_t CallOffset) {
-  for (const auto &VTableInfo : TypeIdMap[TypeId]) {
-    GlobalVariable *VTable = VTableInfo.first;
-    uint64_t VTableOffset = VTableInfo.second;
+  Module &M = *Caller->getParent();
+
+  for (const auto &[VTable, VTableOffset] : TypeIdMap[TypeId]) {
+    uint64_t SlotOffset = VTableOffset + CallOffset;
 
     Constant *Ptr =
-        getPointerAtOffset(VTable->getInitializer(), VTableOffset + CallOffset,
-                           *Caller->getParent(), VTable);
+        getPointerAtOffset(VTable->getInitializer(), SlotOffset, M, VTable);
     if (!Ptr) {
-      LLVM_DEBUG(dbgs() << "can't find pointer in vtable!\n");
-      VFESafeVTablesAndFns.erase(VTable);
+      // A slot that is NULL does not reference a function, so there is nothing
+      // to keep alive. We can still perform VFE on this vtable.
+      if (!isNullVTableSlot(VTable, SlotOffset, M)) {
+        LLVM_DEBUG(dbgs() << "can't find pointer in vtable!\n");
+        VFESafeVTablesAndFns.erase(VTable);
+      }
       continue;
     }
 
@@ -273,15 +297,16 @@ void GlobalDCEPass::ScanVTableLoad(Function *Caller, Metadata *TypeId,
         Callee = dyn_cast<GlobalValue>(Ptr);
 
     if (!Callee) {
-      LLVM_DEBUG(dbgs() << "vtable entry is not function pointer or a .ptrauth "
-                           "global variable!\n");
-      VFESafeVTablesAndFns.erase(VTable);
+      if (!isNullVTableSlot(VTable, SlotOffset, M)) {
+        LLVM_DEBUG(dbgs() << "vtable entry is not function pointer!\n");
+        VFESafeVTablesAndFns.erase(VTable);
+      }
       continue;
     }
 
     LLVM_DEBUG(dbgs() << "vfunc dep " << Caller->getName() << " -> "
                       << Callee->getName() << "\n");
-    GVDependencies[Caller].insert(Callee);
+    VFuncDependencies[Caller].insert({VTable, Callee});
   }
 }
 
@@ -291,6 +316,10 @@ void GlobalDCEPass::ScanTypeCheckedLoadIntrinsics(Module &M) {
       Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load);
   Function *TypeCheckedLoadRelativeFunc = Intrinsic::getDeclarationIfExists(
       &M, Intrinsic::type_checked_load_relative);
+
+  // Keep track of which (function, type id, offset) triples we've already
+  // scanned, to prevent repeated work.
+  DenseSet<std::tuple<Function *, Metadata *, uint64_t>> ScannedLoads;
 
   auto scan = [&](Function *CheckedLoadFunc) {
     if (!CheckedLoadFunc)
@@ -306,7 +335,10 @@ void GlobalDCEPass::ScanTypeCheckedLoadIntrinsics(Module &M) {
       auto *TypeId = cast<MetadataAsValue>(TypeIdValue)->getMetadata();
 
       if (Offset) {
-        ScanVTableLoad(CI->getFunction(), TypeId, Offset->getZExtValue());
+        if (ScannedLoads
+                .insert({CI->getFunction(), TypeId, Offset->getZExtValue()})
+                .second)
+          ScanVTableLoad(CI->getFunction(), TypeId, Offset->getZExtValue());
       } else {
         // type.checked.load with a non-constant offset, so assume every entry
         // in every matching vtable is used.
@@ -322,7 +354,7 @@ void GlobalDCEPass::ScanTypeCheckedLoadIntrinsics(Module &M) {
 }
 
 void GlobalDCEPass::AddVirtualFunctionDependencies(Module &M) {
-  if (!ClEnableVFE)
+  if (!getIPOOptions(M).enable_vfe)
     return;
 
   // If the Virtual Function Elim module flag is present and set to zero, then
@@ -479,6 +511,14 @@ void GlobalDCEPass::PropagateLivenessToConditionallyUsed(Module &M) {
     if (NewSize == OldSize) break;
   }
 
+  // setUsedInitializer replaces @llvm.used with a new global and deletes the
+  // old one. The old one was already marked live and has dependency edges, so
+  // forget it before it is freed; otherwise the next liveness propagation would
+  // start from a dangling pointer. Everything it kept alive has already been
+  // marked live by the propagation above, and the globals added to the new
+  // array were marked live explicitly.
+  AliveGlobals.erase(Used);
+  GVDependencies.erase(Used);
   Used = setUsedInitializer(*Used, NewUsedArray);
   MarkLive(*Used);
 }
@@ -486,13 +526,27 @@ void GlobalDCEPass::PropagateLivenessToConditionallyUsed(Module &M) {
 PreservedAnalyses GlobalDCEPass::run(Module &M, ModuleAnalysisManager &MAM) {
   bool Changed = false;
 
+  // Only the analyses of the deleted functions need to be cleared.
+  FunctionAnalysisManager *FAM = nullptr;
+  if (MAM.isPassRegistered<FunctionAnalysisManagerModuleProxy>()) {
+    if (auto *FAMProxy =
+            MAM.getCachedResult<FunctionAnalysisManagerModuleProxy>(M))
+      FAM = &FAMProxy->getManager();
+  }
+
   // The algorithm first computes the set L of global variables that are
-  // trivially live.  Then it walks the initialization of these variables to
-  // compute the globals used to initialize them, which effectively builds a
-  // directed graph where nodes are global variables, and an edge from A to B
-  // means B is used to initialize A.  Finally, it propagates the liveness
-  // information through the graph starting from the nodes in L. Nodes note
-  // marked as alive are discarded.
+  // trivially live.
+  //
+  // Then it walks the initialization of these variables to compute the globals
+  // used to initialize them, which effectively builds a directed graph where
+  // nodes are global variables, and an edge from A to B means B is used to
+  // initialize A.
+  //
+  // Finally, it propagates the liveness information through the graph starting
+  // from the nodes in L. A virtual call only keeps a virtual function alive
+  // when its vtable is also live.
+  //
+  // Nodes not marked as alive are discarded.
 
   // Remove empty functions from the global ctors list.
   Changed |= optimizeGlobalCtorsList(
@@ -581,6 +635,8 @@ PreservedAnalyses GlobalDCEPass::run(Module &M, ModuleAnalysisManager &MAM) {
   for (Function &F : M)
     if (!AliveGlobals.count(&F)) {
       DeadFunctions.push_back(&F);         // Keep track of dead globals
+      if (FAM)
+        FAM->clear(F, F.getName());
       if (!F.isDeclaration())
         F.deleteBody();
     }
@@ -659,13 +715,19 @@ PreservedAnalyses GlobalDCEPass::run(Module &M, ModuleAnalysisManager &MAM) {
   AliveGlobals.clear();
   ConstantDependenciesCache.clear();
   GVDependencies.clear();
+  VFuncDependencies.clear();
+  PendingVFuncs.clear();
   ComdatMembers.clear();
   TypeIdMap.clear();
   VFESafeVTablesAndFns.clear();
 
-  if (Changed)
-    return PreservedAnalyses::none();
-  return PreservedAnalyses::all();
+  if (!Changed)
+    return PreservedAnalyses::all();
+
+  PreservedAnalyses PA;
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
+  PA.preserveSet<AllAnalysesOn<Function>>();
+  return PA;
 }
 
 void GlobalDCEPass::printPipeline(

@@ -49,6 +49,7 @@
 #include "swift/Basic/Located.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/PrimarySpecificPaths.h"
+#include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Demangling/ManglingFlavor.h"
@@ -254,7 +255,7 @@ SwiftASTContext::GetSwiftType(CompilerType compiler_type) {
   if (compiler_type.GetTypeSystem().GetSharedPointer().get() == this)
     return reinterpret_cast<swift::TypeBase *>(
         compiler_type.GetOpaqueQualType());
-  return ReconstructType(compiler_type.GetMangledTypeName());
+  return ReconstructType(ConstString(compiler_type.GetMangledTypeName()));
 }
 
 swift::Type SwiftASTContext::GetSwiftType(opaque_compiler_type_t opaque_type) {
@@ -283,10 +284,9 @@ SwiftASTContext::GetCanonicalSwiftType(opaque_compiler_type_t opaque_type) {
   return GetCanonicalSwiftType(CompilerType(weak_from_this(), opaque_type));
 }
 
-ConstString SwiftASTContext::GetMangledTypeName(opaque_compiler_type_t type) {
-  VALID_OR_RETURN_CHECK_TYPE(type, ConstString("<invalid Swift context>"),
-                             ConstString("<invalid type>"));
-  return GetMangledTypeName(GetSwiftType(type).getPointer());
+std::string SwiftASTContext::GetMangledTypeName(opaque_compiler_type_t type) {
+  VALID_OR_RETURN_CHECK_TYPE(type, "<invalid Swift context>", "<invalid type>");
+  return GetMangledTypeName(GetSwiftType(type).getPointer()).GetString();
 }
 
 typedef lldb_private::ThreadSafeDenseMap<swift::ASTContext *, SwiftASTContext *>
@@ -656,8 +656,7 @@ public:
 
       LOG_PRINTF(GetLog(LLDBLog::Types),
                  "case_name = %s, type = %s, is_indirect = %s",
-                 case_name.AsCString(""),
-                 case_type.GetTypeName().AsCString(""),
+                 case_name.AsCString(""), case_type.GetTypeName().c_str(),
                  is_indirect ? "yes" : "no");
 
       std::unique_ptr<ElementInfo> elem_info(
@@ -889,10 +888,6 @@ SwiftASTContext::GetCachedEnumInfo(opaque_compiler_type_t type) {
   if (auto *enum_type = swift_can_type->getAs<swift::EnumType>()) {
     enum_info_sp.reset(GetEnumInfoFromEnumDecl(this, swift_can_type,
                                                enum_type->getDecl()));
-  } else if (auto *bound_enum_type =
-                 swift_can_type->getAs<swift::BoundGenericEnumType>()) {
-    enum_info_sp.reset(GetEnumInfoFromEnumDecl(this, swift_can_type,
-                                               bound_enum_type->getDecl()));
   }
 
   if (enum_info_sp.get())
@@ -936,8 +931,7 @@ static std::string GetClangModulesCacheProperty() {
 }
 
 void SwiftASTContext::ConfigureDefaultCASStorage(const ModuleSP &module_sp) {
-  llvm::ArrayRef<ModuleList::CAS> all_cas =
-      ModuleList::GetCASStorage(module_sp);
+  std::vector<ModuleList::CAS> all_cas = ModuleList::GetCASStorage(module_sp);
   if (all_cas.empty()) {
     HEALTH_LOG_PRINTF("Did not create CAS: no CAS associated with module");
     return;
@@ -1134,6 +1128,8 @@ void SwiftASTContext::SetCompilerInvocationLLDBOverrides() {
   }
 }
 
+static bool IsDWARFImported(const swift::ModuleDecl &module);
+
 SwiftASTContext::~SwiftASTContext() {
 #ifndef NDEBUG
   m_ast_context_mutex.lock();
@@ -1142,6 +1138,58 @@ SwiftASTContext::~SwiftASTContext() {
     // to be destroyed before the swift::ASTContext is destroyed.
     assert(!GetASTMap().Lookup(ctx) && "ast context still in global map");
   m_ast_context_mutex.unlock();
+
+  // The test suite runs Swift tests that use Clang a second time with the
+  // ClangImporter disabled, which is pointless for programs that don't import
+  // any Clang modules or bridging headers. Heuristically check that tests are
+  // marked correctly: With the ClangImporter disabled, every context that
+  // loaded user code should also load a bridging header or a Clang module other
+  // than the Swift runtime's shims. Otherwise, no context should load either.
+  const auto &props = ModuleList::GetGlobalModuleListProperties();
+  bool clangimporter_disabled =
+      m_compiler_invocation_up &&
+      m_compiler_invocation_up->getClangImporterOptions().DisableSourceImport;
+  if (props.GetSwiftValidateTypeSystem() &&
+      (clangimporter_disabled || TestingProperties::GetGlobalTestingProperties()
+                                     .GetSwiftValidateNoClangImports()) &&
+      m_ast_context_up && !HasFatalErrors()) {
+    bool user_module = false;
+    bool clang_module = false;
+    for (auto &entry : m_ast_context_up->getLoadedModules()) {
+      llvm::StringRef name = entry.second->getName().str();
+      // Implicit stdlib imports and expressions don't count as user code.
+      if (!entry.second->isNonSwiftModule()) {
+        user_module |= name != "Swift" && name != "SwiftOnoneSupport" &&
+                       !name.starts_with("_");
+        // A Clang module is registered under the name of its Swift overlay.
+        clang_module |= entry.second->getUnderlyingModuleIfOverlay() != nullptr;
+        // A bridging header is imported as the ClangImporter's header module.
+        if (m_clangimporter) {
+          llvm::SmallVector<swift::ImportedModule, 8> imports;
+          entry.second->getImportedModules(
+              imports, swift::ModuleDecl::getImportFilterAll());
+          clang_module |= llvm::any_of(imports, [&](const auto &import) {
+            return import.importedModule ==
+                   m_clangimporter->getImportedHeaderModule();
+          });
+        }
+      } else if (!name.ends_with("Shims") &&
+                 // SwiftPlatform is the runtime's platform abstraction
+                 // layer, which the Embedded stdlib modules import.
+                 name != "SwiftPlatform") {
+        // With the ClangImporter enabled, DWARFImporter only stands in for
+        // Swift modules that failed to load.
+        clang_module |=
+            clangimporter_disabled || !IsDWARFImported(*entry.second);
+      }
+    }
+    if (clangimporter_disabled)
+      assert((!user_module || clang_module) &&
+             "ClangImporter disabled, but no Clang module was imported");
+    else
+      assert(!clang_module &&
+             "Clang module imported, but the ClangImporter is never disabled");
+  }
 #endif
 }
 
@@ -1434,9 +1482,9 @@ static bool DeserializeAllCompilerFlags(
       StringRef moduleData = buf.substr(0, info.bytes);
 
       auto remap = [&](const std::string &path) {
-        ConstString remapped;
-        if (path_map.RemapPath(ConstString(path), remapped))
-          return remapped.GetStringRef().str();
+        std::string remapped;
+        if (path_map.RemapPath(path, remapped))
+          return remapped;
         return path;
       };
 
@@ -1942,7 +1990,7 @@ void SwiftASTContext::ConfigureModuleValidation(
 #endif
   }
 
-  if (!validate_pcm)
+  if (!validate_pcm && GetClangImporterOptions().DirectClangCC1ModuleBuild)
     extra_args.push_back("-fno-modules-check-relocated");
   LOG_PRINTF(GetLog(LLDBLog::Types), "PCM validation is %s",
              validate_pcm ? "enabled" : "disabled");
@@ -2218,17 +2266,21 @@ void SwiftASTContext::ApplyDiagnosticOptions() {
 
   if (!opts.LocalizationCode.empty() && !opts.LocalizationPath.empty())
     GetDiagnosticEngine().setLocalization(opts.LocalizationCode,
-                                          opts.LocalizationPath);
+                                          opts.LocalizationPath,
+                                          *GetSourceManager().getFileSystem());
 }
 
 void SwiftASTContext::RemapClangImporterOptions(
     const PathMappingList &path_map) {
+  if (path_map.IsEmpty())
+    return;
+
   auto &options = GetClangImporterOptions();
-  ConstString remapped;
-  if (path_map.RemapPath(ConstString(options.BridgingHeader), remapped)) {
+  std::string remapped;
+  if (path_map.RemapPath(options.BridgingHeader, remapped)) {
     LOG_PRINTF(GetLog(LLDBLog::Types), "remapped %s -> %s",
-               options.BridgingHeader.c_str(), remapped.GetCString());
-    options.BridgingHeader = remapped.GetCString();
+               options.BridgingHeader.c_str(), remapped.c_str());
+    options.BridgingHeader = remapped;
   }
 
   // Previous argument was the dash-option of an option pair.
@@ -2251,11 +2303,10 @@ void SwiftASTContext::RemapClangImporterOptions(
       continue;
     }
 
-    if (path_map.RemapPath(ConstString(arg), remapped)) {
+    if (path_map.RemapPath(arg, remapped)) {
       LOG_PRINTF(GetLog(LLDBLog::Types), "remapped %s -> %s%s",
-                 arg.str().c_str(), prefix.str().c_str(),
-                 remapped.GetCString());
-      arg_string = prefix.str() + remapped.GetCString();
+                 arg.str().c_str(), prefix.str().c_str(), remapped.c_str());
+      arg_string = prefix.str() + remapped;
     }
   }
 }
@@ -2376,36 +2427,6 @@ static std::string GetModuleNameForLog(Module &module) {
   return name.empty() ? "<unknown module>" : name.str();
 }
 
-/// Force parsing of the CUs to extract the SDK info.
-static std::string GetSDKPathFromDebugInfo(std::string m_description,
-                                           Module &module) {
-  auto platform_sp = Platform::GetHostPlatform();
-  if (!platform_sp)
-    return {};
-  auto sdk_or_err = platform_sp->GetSDKPathFromDebugInfo(module);
-  if (!sdk_or_err) {
-    llvm::handleAllErrors(
-        sdk_or_err.takeError(), [&](const UnimplementedError &error) {},
-        [&](const llvm::ErrorInfoBase &error) {
-          Debugger::ReportError(
-              "error while parsing SDK path from debug info: " +
-              toString(sdk_or_err.takeError()));
-        });
-    return {};
-  }
-
-  auto [sdk, found_mismatch] = std::move(*sdk_or_err);
-
-  if (found_mismatch)
-    HEALTH_LOG_PRINTF(
-        "Unsupported mixing of public and internal SDKs in "
-        "'%s'. Mixed use of SDKs indicates use of different "
-        "toolchains, which is not supported.",
-        GetModuleNameForLog(module).c_str());
-
-  return GetSDKPath(m_description, std::move(sdk));
-}
-
 static std::vector<llvm::StringRef>
 GetASTBuffersFromModule(const std::string &m_description,
                         llvm::ArrayRef<lldb::DataBufferSP> ast_file_datas,
@@ -2427,6 +2448,15 @@ static bool IsDWARFImported(const swift::ModuleDecl &module) {
   return llvm::any_of(module.getFiles(), [](const swift::FileUnit *file_unit) {
     return (file_unit->getKind() == swift::FileUnitKind::DWARFModule);
   });
+}
+
+/// Return why \p stdlib can't be used, or nullptr if it can.
+static const char *GetStdlibProblem(const swift::ModuleDecl &stdlib) {
+  if (stdlib.failedToLoad())
+    return "failed to load";
+  if (IsDWARFImported(stdlib))
+    return "could not be imported";
+  return nullptr;
 }
 
 /// Detect whether this is a proper Swift module.
@@ -2564,9 +2594,7 @@ ProcessModule(Module &module, std::string m_description,
             invocation, module_name, module_filter, buffers,
             module.GetSourceMappingList(), discover_implicit_search_paths,
             m_description, errs, got_serialized_options, found_swift_modules)) {
-      // TODO: After removing DeserializeAllCompilerFlags from
-      //       CreateInstance(per-Module), errs will need to be
-      //       collected here and surfaced.
+      // TODO: Collect errs here and surface them.
     }
 
   // Copy the interesting deserialized flags to the out parameters.
@@ -2596,290 +2624,6 @@ ProcessModule(Module &module, std::string m_description,
 static void EnableEmbeddedSwift(SwiftASTContext &swift_ast_ctx) {
   swift_ast_ctx.GetCompilerInvocation().setCommonEmbeddedSwiftOptions(
       swift::CompilerInvocation::EmbeddedSwiftContext::DebuggerExpression);
-}
-
-lldb::TypeSystemSP
-SwiftASTContext::CreateInstance(lldb::LanguageType language, Module &module,
-                                TypeSystemSwiftTypeRef &typeref_typesystem) {
-  TargetSP target = typeref_typesystem.GetTargetWP().lock();
-  if (!SwiftASTContextSupportsLanguage(language))
-    return lldb::TypeSystemSP();
-
-  if (!ModuleList::GetGlobalModuleListProperties()
-           .GetSwiftEnableASTContext())
-    return lldb::TypeSystemSP();
-
-  std::string m_description;
-  {
-    llvm::raw_string_ostream ss(m_description);
-    ss << "SwiftASTContext";
-    ss << "ForModule";
-    ss << '(' << '"';
-    module.GetDescription(ss, eDescriptionLevelBrief);
-    ss << '"' << ')';
-  }
-  LLDB_SCOPED_TIMERF("%s::CreateInstance", m_description.c_str());
-  std::vector<std::pair<std::string, bool>> module_search_paths;
-  std::vector<std::pair<std::string, bool>> framework_search_paths;
-
-  LOG_PRINTF(GetLog(LLDBLog::Types), "(Module)");
-
-  auto logError = [&](const char *message) {
-    HEALTH_LOG_PRINTF("Failed to create module context - %s", message);
-  };
-
-  ArchSpec arch = module.GetArchitecture();
-  if (!arch.IsValid()) {
-    logError("invalid module architecture");
-    return {};
-  }
-
-  ObjectFile *objfile = module.GetObjectFile();
-  if (!objfile) {
-    logError("no object file for module");
-    return {};
-  }
-
-  ArchSpec object_arch = objfile->GetArchitecture();
-  if (!object_arch.IsValid()) {
-    logError("invalid objfile architecture");
-    return {};
-  }
-
-  llvm::Triple triple = GetSwiftFriendlyTriple(arch.GetTriple());
-  if (triple.getOS() == llvm::Triple::UnknownOS) {
-    // cl_kernels are the only binaries that don't have an
-    // LC_MIN_VERSION_xxx load command. This avoids a Swift assertion.
-
-#if defined(__APPLE__)
-    switch (triple.getArch()) {
-    default:
-      triple.setOS(llvm::Triple::MacOSX);
-      break;
-    case llvm::Triple::arm:
-    case llvm::Triple::armeb:
-    case llvm::Triple::aarch64:
-    case llvm::Triple::aarch64_be:
-      triple.setOS(llvm::Triple::IOS);
-      break;
-    }
-
-#else
-    // Not an elegant hack on OS X, not an elegant hack elsewhere.
-    // But we shouldn't be claiming things are Mac binaries when they
-    // are not.
-    triple.setOS(HostInfo::GetArchitecture().GetTriple().getOS());
-#endif
-  }
-
-  // If there is a target this may be a fallback scratch context.
-  std::shared_ptr<SwiftASTContext> swift_ast_sp(
-      static_cast<SwiftASTContext *>(new SwiftASTContextForModule(
-          m_description, module.shared_from_this(),
-          typeref_typesystem.GetTypeSystemSwiftTypeRef())));
-  bool suppress_config_log = false;
-  auto defer_log = llvm::scope_exit([swift_ast_sp, &suppress_config_log] {
-    // To avoid spamming the log with useless info, we don't log the
-    // configuration if everything went fine and the current module
-    // doesn't have any Swift contents (i.e., the shared cache dylibs).
-    if (!suppress_config_log)
-      swift_ast_sp->LogConfiguration();
-  });
-
-  // This is a module AST context, mark it as such.
-  swift_ast_sp->m_is_scratch_context = false;
-  swift_ast_sp->GetLanguageOptions().EnableAccessControl = false;
-  swift_ast_sp->GetLanguageOptions().EnableCXXInterop =
-      module.IsSwiftCxxInteropEnabled();
-
-  if (module.IsEmbeddedSwift())
-    EnableEmbeddedSwift(*swift_ast_sp);
-
-  bool found_swift_modules = false;
-  SymbolFile *sym_file = module.GetSymbolFile();
-
-  if (sym_file) {
-    bool got_serialized_options = false;
-    llvm::SmallString<0> error;
-    llvm::raw_svector_ostream errs(error);
-    // Implicit search paths will be discovered by ValidateSectionModules().
-    bool discover_implicit_search_paths = false;
-    auto ast_file_datas = module.GetASTData(eLanguageTypeSwift);
-    std::string module_name = module.GetSpecificationDescription();
-    StringRef module_filter;
-    std::vector<llvm::StringRef> buffers =
-        GetASTBuffersFromModule(m_description, ast_file_datas, module_name);
-
-    // If no N_AST symbols exist, this is not an error.
-    if (!buffers.empty())
-      if (DeserializeAllCompilerFlags(
-              swift_ast_sp->GetCompilerInvocation(), module_name, module_filter,
-              buffers, module.GetSourceMappingList(),
-              discover_implicit_search_paths, m_description, errs,
-              got_serialized_options, found_swift_modules)) {
-        // Validation errors are not fatal for the context.
-        swift_ast_sp->AddDiagnostic(eSeverityError, errs.str());
-      }
-
-    llvm::StringRef serialized_triple =
-        swift_ast_sp->GetCompilerInvocation().getTargetTriple();
-    if (!serialized_triple.empty()) {
-      LOG_PRINTF(GetLog(LLDBLog::Types),
-                 "Serialized/default triple would have been %s.",
-                 serialized_triple.str().c_str());
-    }
-
-    // SDK path setup.
-    //
-    // This step is skipped for modules that don't have any Swift
-    // debug info. (We assume that a module without a .swift_ast
-    // section has no debuggable Swift code). This skips looking
-    // through all the shared cache dylibs when they don't have debug
-    // info.
-    if (found_swift_modules) {
-      llvm::StringRef serialized_sdk_path =
-          swift_ast_sp->GetCompilerInvocation().getSDKPath();
-      if (serialized_sdk_path.empty())
-        LOG_PRINTF(GetLog(LLDBLog::Types), "No serialized SDK path.");
-      else
-        LOG_PRINTF(GetLog(LLDBLog::Types), "Serialized SDK path is %s.",
-                   serialized_sdk_path.str().c_str());
-
-      std::string sdk_path = GetSDKPathFromDebugInfo(m_description, module);
-      if (FileSystem::Instance().Exists(sdk_path)) {
-        // Note that this is not final. InitializeSearchPathOptions()
-        // will set the SDK path based on the triple if this fails.
-        swift_ast_sp->SetPlatformSDKPath(sdk_path);
-        swift_ast_sp->GetCompilerInvocation().setSDKPath(sdk_path);
-      }
-    }
-  }
-
-  SymbolContext sc;
-  module.CalculateSymbolContext(&sc);
-  swift_ast_sp->ConfigureDefaultCASStorage(sc.module_sp);
-
-  // The serialized triple is the triple of the last binary
-  // __swiftast section that was processed. Instead of relying on
-  // the section contents order, we overwrite the triple in the
-  // CompilerInvocation with the triple recovered from the binary.
-  swift_ast_sp->SetTriple(triple, &module);
-
-  std::string resource_dir =
-      HostInfo::GetSwiftResourceDir(triple, swift_ast_sp->GetPlatformSDKPath());
-  ConfigureResourceDirs(swift_ast_sp->GetCompilerInvocation(), resource_dir,
-                        triple);
-  ConfigureModuleCachePath(*swift_ast_sp);
-
-  swift_ast_sp->SetCompilerInvocationLLDBOverrides();
-
-  // Collect search paths before importing modules.
-  const bool discover_implicit_search_paths = false;
-  const bool use_all_compiler_flags = false;
-  const bool is_target_module = true;
-
-  std::string error;
-  StringRef module_filter;
-  std::vector<swift::PluginSearchOption> plugin_search_options;
-  std::vector<std::string> extra_clang_args = swift_ast_sp->GetClangArguments();
-  swift_ast_sp->GetClangImporterOptions().ExtraArgs.clear();
-
-  ProcessModule(module, m_description, discover_implicit_search_paths,
-                use_all_compiler_flags, is_target_module, module_filter, triple,
-                plugin_search_options, module_search_paths,
-                framework_search_paths, extra_clang_args, error);
-  if (!error.empty())
-    swift_ast_sp->AddDiagnostic(eSeverityError, error);
-
-  // Apply the working directory to all relative paths.
-  StringRef overrideOpts = target ? target->GetSwiftClangOverrideOptions() : "";
-  swift_ast_sp->AddExtraClangArgs(extra_clang_args, module_search_paths,
-                                  framework_search_paths, overrideOpts);
-  if (target)
-    swift_ast_sp->AddUserClangArgs(*target);
-  else
-    swift_ast_sp->AddUserClangArgs(Target::GetGlobalProperties());
-
-  // Apply source path remappings found in the module's dSYM.
-  swift_ast_sp->RemapClangImporterOptions(module.GetSourceMappingList());
-
-  // Apply source path remappings found in the target settings.
-  if (target)
-    swift_ast_sp->RemapClangImporterOptions(target->GetSourcePathMap());
-  swift_ast_sp->FilterClangImporterOptions(
-      swift_ast_sp->GetClangImporterOptions().ExtraArgs, swift_ast_sp.get());
-
-  swift_ast_sp->InitializeSearchPathOptions();
-  swift_ast_sp->AddModuleSearchPaths(module_search_paths);
-  swift_ast_sp->AddFrameworkSearchPaths(framework_search_paths);
-
-  if (!swift_ast_sp->GetClangImporter()) {
-    LOG_PRINTF(
-        GetLog(LLDBLog::Types),
-        "(\"%s\") returning NULL - couldn't create a ClangImporter",
-        GetModuleNameForLog(module).c_str());
-    return {};
-  }
-
-  if (swift_ast_sp->HasFatalErrors()) {
-    logError(swift_ast_sp->GetFatalErrors().AsCString());
-    return {};
-  }
-
-  {
-    const bool can_create = true;
-
-    // Report progress on module importing by using a callback function in
-    // swift::ASTContext
-    auto ast_context = swift_ast_sp->GetASTContext();
-    Progress progress("Importing Swift standard library");
-    ast_context->SetPreModuleImportCallback(
-        [&progress](llvm::StringRef module_name,
-                    swift::ASTContext::ModuleImportKind kind) {
-          progress.Increment(1, module_name.str());
-        });
-
-    // Clear the callback function on scope exit to prevent an out-of-scope
-    // access of the progress local variable
-    auto on_exit = llvm::scope_exit([&]() {
-      ast_context->SetPreModuleImportCallback(
-          [](llvm::StringRef module_name,
-             swift::ASTContext::ModuleImportKind kind) {});
-    });
-
-    swift::ModuleDecl *stdlib =
-        ast_context->getStdlibModule(can_create);
-    swift_ast_sp->m_post_first_import = true;
-    if (!stdlib || IsDWARFImported(*stdlib)) {
-      logError("couldn't load the Swift stdlib");
-      return {};
-    }
-  }
-
-  // Import serialized modules.
-  std::vector<std::string> module_names;
-  swift_ast_sp->RegisterSectionModules(module, module_names);
-  if (!module_names.size()) {
-    // This dylib has no Swift contents; logging the configuration is pointless.
-    suppress_config_log = true;
-  } else {
-    swift_ast_sp->ImportSectionModules(module, module_names);
-    if (GetLog(LLDBLog::Types)) {
-      std::lock_guard<std::recursive_mutex> locker(g_log_mutex);
-      LOG_PRINTF(
-          GetLog(LLDBLog::Types), "((Module*)%p, \"%s\") = %p",
-          static_cast<void *>(&module),
-          GetModuleNameForLog(module).c_str(),
-          static_cast<void *>(swift_ast_sp.get()));
-    }
-  }
-
-  if (swift_ast_sp->HasFatalErrors()) {
-    logError(swift_ast_sp->GetFatalErrors().AsCString());
-    return {};
-  }
-
-  return swift_ast_sp;
 }
 
 static bool IsUnitTestExecutable(lldb_private::Module &module) {
@@ -2966,21 +2710,7 @@ bool SwiftASTContext::SetupFileSystemFromCacheKey(llvm::StringRef cache_key) {
     return false;
   }
 
-  std::string includeTreeFileList;
-  auto err = swift::iterateCommandLine(
-      *m_cas, *ref, [&](llvm::StringRef cmd) -> llvm::Error {
-        if (cmd.consume_front("-clang-include-tree-filelist "))
-          includeTreeFileList = cmd;
-
-        return llvm::Error::success();
-      });
-  if (err) {
-    LLDB_LOG_ERROR(GetLog(LLDBLog::Types), std::move(err),
-                   "failed to extract cas fs from file system: {0}");
-    return false;
-  }
-
-  auto fs = swift::createCASFileSystem(*m_cas, "", includeTreeFileList);
+  auto fs = swift::createCASFileSystemFromCacheKey(*m_cas, *ref);
   if (!fs) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Types), fs.takeError(),
                    "failed to create CAS file sytem from cache key: {0}");
@@ -3011,11 +2741,19 @@ bool SwiftASTContext::DiscoverExplicitMainModule(const SymbolContext &sc,
   if (!cu_imports.size())
     return false;
   const SourceModule &module = cu_imports.front();
+  // An empty path can't be loaded; return before the lookups below log a
+  // failure for it.
+  if (module.search_path.IsEmpty())
+    return false;
+  StringRef module_name;
+  if (module.path.size())
+    module_name = module.path.front();
   std::unique_ptr<llvm::MemoryBuffer> buffer;
   std::optional<std::string> moduleCacheKey;
   // If a dSYM aggregates multiple CAS, pick the one that actually
   // resolves this module's CASID — not just the first-instantiated
   // entry ConfigureDefaultCASStorage picked.
+  std::string cas_error;
   if (auto matched = ModuleList::GetCASForID(
           sc.module_sp, module.search_path.GetStringRef())) {
     InitializeCASOptions(*matched);
@@ -3023,19 +2761,31 @@ bool SwiftASTContext::DiscoverExplicitMainModule(const SymbolContext &sc,
                "Re-bound CAS to match main module CASID: %s",
                matched->configuration.CASPath.c_str());
   } else {
-    consumeError(matched.takeError());
+    // Only reported if the main module can't be loaded some other way.
+    cas_error = llvm::toString(matched.takeError());
   }
+  // Without the main module there is no explicit module map, so a failure
+  // here changes how every later import is resolved; report it in the health
+  // log.
   if (auto E = GetModuleContentsFromCAS(module.search_path).moveInto(buffer)) {
-    LLDB_LOG_ERROR(GetLog(LLDBLog::Types), std::move(E),
-                   "Could not open {1}: {0}", module.search_path);
+    std::string msg = llvm::toString(std::move(E));
+    HEALTH_LOG_PRINTF("Could not load main module \"%s\" (%s) from CAS "
+                      "\"%s\": %s",
+                      module_name.str().c_str(),
+                      module.search_path.AsCString(""),
+                      GetCASOptions().Config.CASPath.c_str(), msg.c_str());
     return false;
-  } 
+  }
   if (!buffer) {
     if (auto E = llvm::errorOrToExpected(llvm::MemoryBuffer::getFile(
                                              module.search_path.GetStringRef()))
                      .moveInto(buffer)) {
-      LLDB_LOG_ERROR(GetLog(LLDBLog::Types), std::move(E),
-                     "Could not open {1}: {0}", module.search_path);
+      std::string msg = llvm::toString(std::move(E));
+      if (!cas_error.empty())
+        msg += " (CAS lookup: " + cas_error + ")";
+      HEALTH_LOG_PRINTF("Could not load main module \"%s\" from \"%s\": %s",
+                        module_name.str().c_str(),
+                        module.search_path.AsCString(""), msg.c_str());
       return false;
     }
   } else {
@@ -3043,8 +2793,9 @@ bool SwiftASTContext::DiscoverExplicitMainModule(const SymbolContext &sc,
     SetupFileSystemFromCacheKey(*moduleCacheKey);
   }
   if (!buffer) {
-    LOG_PRINTF(GetLog(LLDBLog::Types), "Failed to load module: %s",
-               module.search_path.GetString().c_str());
+    HEALTH_LOG_PRINTF("Failed to load main module \"%s\" from \"%s\"",
+                      module_name.str().c_str(),
+                      module.search_path.AsCString(""));
     return false;
   }
   LOG_PRINTF(GetLog(LLDBLog::Types), "Discovered main module %s",
@@ -3056,9 +2807,6 @@ bool SwiftASTContext::DiscoverExplicitMainModule(const SymbolContext &sc,
   bool found_swift_modules = false;
   bool got_serialized_options = false;
   llvm::raw_string_ostream errs(error);
-  StringRef module_name;
-  if (module.path.size())
-    module_name = module.path.front();
   swift::CompilerInvocation fresh_invocation;
   m_main_swift_module = module.search_path;
   m_main_swift_module_map = std::make_unique<swift::ExplicitSwiftModuleMap>();
@@ -3085,6 +2833,9 @@ bool SwiftASTContext::DiscoverExplicitMainModule(const SymbolContext &sc,
       /*search_paths_only=*/false, m_explicit_swift_module_map.get(),
       m_explicit_clang_module_map.get());
   if (found_errors || !error.empty()) {
+    HEALTH_LOG_PRINTF(
+        "Could not read compiler flags from main module \"%s\": %s",
+        module_name.str().c_str(), errs.str().c_str());
     AddDiagnostic(eSeverityError, errs.str());
     return false;
   }
@@ -3164,6 +2915,40 @@ void SwiftASTContext::DiscoverImplicitlyTrackedModules(
   }
 }
 
+/// Warn if \p comp_unit was built by a Swift compiler that doesn't match the
+/// one integrated into LLDB.
+static void ReportToolchainMismatch(Module &module, CompileUnit &comp_unit,
+                                    Target &target) {
+  // The debugger driving a scripted process is unrelated to the toolchain that
+  // built the target, so a mismatch is expected and not actionable.
+  if (target.GetProcessLaunchInfo().IsScriptedProcess())
+    return;
+
+  // Before there is a process, the setting only exists in the global
+  // properties.
+  ProcessSP process_sp = target.GetProcessSP();
+  const ProcessProperties &process_properties =
+      process_sp ? *process_sp : Process::GetGlobalProperties();
+  if (!process_properties.GetWarningsToolchainMismatch())
+    return;
+
+  SymbolFile *sym_file = module.GetSymbolFile();
+  if (!sym_file)
+    return;
+  llvm::VersionTuple sym_file_version = sym_file->GetProducerVersion(comp_unit);
+  llvm::VersionTuple swift_version =
+      swift::version::getCurrentCompilerVersion();
+  if (sym_file_version == swift_version)
+    return;
+
+  module.ReportWarning(
+      "was compiled with a different Swift compiler (version '{0}') than the "
+      "Swift compiler integrated into LLDB (version '{1}'). Swift expression "
+      "evaluation requires a matching compiler and debugger from the same "
+      "toolchain.",
+      sym_file_version.getAsString(), swift_version.getAsString());
+}
+
 lldb::TypeSystemSP SwiftASTContext::CreateInstance(
     const SymbolContext &sc, TypeSystemSwiftTypeRef &typeref_typesystem,
     bool repl, bool playground, const char *extra_options) {
@@ -3205,6 +2990,11 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
   ModuleSP module_sp = sc.module_sp;
   TargetSP target_sp = typeref_typesystem.GetTargetWP().lock();
 
+  // Only expression evaluation needs a compiler that matches the debugger, so
+  // only an expression context, which always carries a target, reports.
+  if (module_sp && swift_context && target_sp)
+    ReportToolchainMismatch(*module_sp, *cu, *target_sp);
+
   // Make an AST but don't set the triple yet. We need to
   // try and detect if we have a iOS simulator.
   std::shared_ptr<SwiftASTContext> swift_ast_sp;
@@ -3220,7 +3010,12 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
     // This is a scratch AST context, mark it as such.
     swift_ast_sp->m_is_scratch_context = true;
     auto &lang_opts = swift_ast_sp->GetLanguageOptions();
-    lang_opts.EnableCXXInterop = ShouldEnableCXXInterop(cu);
+    // The REPL has no compile unit to infer this from, so C++ interop is on
+    // unless symbols.swift-enable-cxx-interop is explicitly false.
+    lang_opts.EnableCXXInterop =
+        repl ? ModuleList::GetGlobalModuleListProperties()
+                       .GetSwiftEnableCxxInterop() != AutoBool::False
+             : ShouldEnableCXXInterop(cu);
     if (ShouldEnableEmbeddedSwift(cu))
       EnableEmbeddedSwift(*swift_ast_sp);
   } else {
@@ -3247,8 +3042,7 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
 
   LOG_PRINTF(GetLog(LLDBLog::Types), "(Target)");
   auto logError = [&](const char *message) {
-    LOG_PRINTF(GetLog(LLDBLog::Types), "Failed to create scratch context - %s",
-               message);
+    HEALTH_LOG_PRINTF("Failed to create scratch context - %s", message);
     if (target_sp)
       if (StreamSP errs_sp = target_sp->GetDebugger().GetAsyncErrorStream())
         errs_sp->Printf("Cannot create Swift scratch context (%s)", message);
@@ -3286,10 +3080,12 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
     sdk_path_override = true;
   }
 
-  // Get the precise SDK from the symbol context.
+  ModuleSP exe_module_sp =
+      target_sp ? target_sp->GetExecutableModule() : ModuleSP();
+
   std::optional<XcodeSDK> sdk;
-  if (cu)
-    if (auto platform_sp = Platform::GetHostPlatform()) {
+  if (auto platform_sp = Platform::GetHostPlatform()) {
+    if (cu) {
       auto sdk_or_err = platform_sp->GetSDKPathFromDebugInfo(*cu);
       if (!sdk_or_err) {
         llvm::handleAllErrors(
@@ -3301,17 +3097,30 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
             });
 
       } else {
-        sdk = *sdk_or_err;
+        sdk = sdk_or_err->GetSDK();
         LOG_PRINTF(GetLog(LLDBLog::Types), "Using precise SDK: %s",
                    sdk->GetString().str().c_str());
       }
+    } else if (module_sp || exe_module_sp) {
+      // There is no CU, fall back to the SDK of a prevailing module (via either
+      // the symbol context, or the executable). This avoids using a default
+      // SDK, which can cause problems when when debugging a binary built
+      // against non-default SDK.
+      auto &module = *(module_sp ? module_sp : exe_module_sp);
+      if (auto sdk_or_err = platform_sp->GetSDKPathFromDebugInfo(module)) {
+        sdk = sdk_or_err->first.GetSDK();
+        LLDB_LOG(GetLog(LLDBLog::Types), "Using SDK from module: {0} -- {1}",
+                 sdk->GetString(), module_sp->GetFileSpec().GetFilename());
+      } else {
+        LLDB_LOG_ERROR(GetLog(LLDBLog::Types), sdk_or_err.takeError(),
+                       "Could not determine SDK from module: {0}");
+      }
     }
+  }
   // Derive the triple next.
 
   // First, prime the compiler with the options from the main executable:
   bool got_serialized_options = false;
-  ModuleSP exe_module_sp =
-      target_sp ? target_sp->GetExecutableModule() : ModuleSP();
 
   // If we're debugging a testsuite, then treat the main test bundle
   // as the executable.
@@ -3354,7 +3163,7 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
       LOG_PRINTF(GetLog(LLDBLog::Types), "REPL: prefer target triple.");
       preferred_arch = target_arch;
       preferred_triple = target_triple;
-    } else if (!sdk_path_override && !sdk && target_arch) {
+    } else if (!sdk_path_override && !cu && target_arch) {
       LOG_PRINTF(GetLog(LLDBLog::Types),
                  "No Swift debug info: prefer target triple.");
       if (!target_arch.IsCompatibleMatch(module_arch))
@@ -3598,14 +3407,19 @@ lldb::TypeSystemSP SwiftASTContext::CreateInstance(
     }
   }
 
-  // Apply source path remappings found in each module's dSYM.
-  for (ModuleSP module : modules.Modules())
-    if (module)
-      swift_ast_sp->RemapClangImporterOptions(module->GetSourceMappingList());
-
-  // Apply source path remappings found in the target settings.
-  if (target_sp)
-    swift_ast_sp->RemapClangImporterOptions(target_sp->GetSourcePathMap());
+  // Collect the source path remappings found in each module's dSYM
+  // and in the target settings, then apply them in one go. The
+  // expectation is that there are orders of magnitude more modules
+  // than path remappings.
+  {
+    PathMappingList path_map;
+    for (ModuleSP module : modules.Modules())
+      if (module)
+        path_map.Append(module->GetSourceMappingList(), /*notify=*/false);
+    if (target_sp)
+      path_map.Append(target_sp->GetSourcePathMap(), /*notify=*/false);
+    swift_ast_sp->RemapClangImporterOptions(path_map);
+  }
   swift_ast_sp->FilterClangImporterOptions(
       swift_ast_sp->GetClangImporterOptions().ExtraArgs, swift_ast_sp.get());
 
@@ -3716,6 +3530,13 @@ Status SwiftASTContext::GetAllDiagnostics() const {
         ->Clear();
   }
   return error;
+}
+
+void SwiftASTContext::RaiseFatalError(std::string msg) const {
+  // LogFatalErrors() only runs once a later operation checks for fatal errors,
+  // so log when the error is raised.
+  HEALTH_LOG_PRINTF("Raising fatal error: %s", msg.c_str());
+  m_fatal_errors = Status(std::move(msg));
 }
 
 void SwiftASTContext::LogFatalErrors() const {
@@ -4173,6 +3994,11 @@ ThreadSafeASTContext SwiftASTContext::GetASTContext() {
   if (m_ast_context_up.get())
     return {m_ast_context_up.get(), m_ast_context_mutex};
 
+  // Match the compiler, which doesn't search for cross-import overlays in an
+  // explicit module build.
+  if (m_has_explicit_modules)
+    GetSearchPathOptions().DisableCrossImportOverlaySearch = true;
+
   m_ast_context_up.reset(swift::ASTContext::get(
       GetLanguageOptions(), GetTypeCheckerOptions(), GetSILOptions(),
       GetSearchPathOptions(), GetClangImporterOptions(),
@@ -4322,10 +4148,6 @@ ThreadSafeASTContext SwiftASTContext::GetASTContext() {
   if (!m_ast_context_up->SearchPathOpts.getSDKPath().empty() ||
       TargetHasNoSDK()) {
     auto importer_diags = getScopedDiagnosticConsumer();
-    // Since swift::ClangImporter::create() may kick off the import of
-    // the bridging header, we need to switch to explicit mode if
-    // applicable.
-    DisableImplicitImportsRAII(*this);
     clang_importer_up = swift::ClangImporter::create(
         *m_ast_context_up, &GetCompilerInvocation().getIRGenOptions(), "", "",
         m_dependency_tracker.get(), m_dwarfimporter_delegate_up.get());
@@ -4562,13 +4384,19 @@ SwiftASTContext::GetModule(const SourceModule &module, bool *cached) {
     DiagnosticManager diagnostic_manager;
     import_diags->PrintDiagnostics(diagnostic_manager);
     std::string diagnostic = diagnostic_manager.GetString();
-    LOG_PRINTF(GetLog(LLDBLog::Types), "(\"%s\") -- %s",
-               module.path.front().GetCString(), diagnostic.c_str());
+    HEALTH_LOG_PRINTF("(\"%s\") -- failed to import: %s", module_name.c_str(),
+                      diagnostic.c_str());
 
-    // Poison this context if it was the stdlib. Continuing will not
-    // work and risks crashes.
+    // Poison this context if the stdlib is unusable, including when it failed
+    // to load as a dependency of this module. Continuing will not work and
+    // risks crashes.
     if (module_name == swift::STDLIB_NAME)
       RaiseFatalError(diagnostic);
+    else if (llvm::Error error = CheckStdlib())
+      RaiseFatalError(llvm::formatv("{0} while importing \"{1}\":\n{2}",
+                                    llvm::toString(std::move(error)),
+                                    module_name, diagnostic)
+                          .str());
 
     return llvm::createStringError(
         llvm::formatv("failed to get module \"{0}\" from AST context:\n{1}",
@@ -4576,22 +4404,13 @@ SwiftASTContext::GetModule(const SourceModule &module, bool *cached) {
   }
 
   if (!module_decl) {
-    LOG_PRINTF(GetLog(LLDBLog::Types), "failed with no error");
+    HEALTH_LOG_PRINTF("(\"%s\") -- failed to import with no error",
+                      module_name.c_str());
     return llvm::createStringError(llvm::formatv(
         "failed to get module \"{0}\" from AST context", module_name));
   }
   LOG_PRINTF(GetLog(LLDBLog::Types), "(\"%s\") -- found %s",
              module_name.c_str(), module_decl->getName().str().str().c_str());
-
-  // if (is_esml_module) {
-  //  Simulate the effect of the BypassResilience flag in the
-  //  MemoryBufferSerializedModuleLoader.  Explicitly specified
-  //  modules are not typically produced from textual interfaces. By
-  //  disabling resilience, the debugger can directly access private
-  //  members.
-  // if (!module_decl->isBuiltFromInterface())
-  //   module_decl->setBypassResilience();
-  //}
 
   m_swift_module_cache.insert({module_name, *module_decl});
   return *module_decl;
@@ -4602,6 +4421,19 @@ SwiftASTContext::ImportStdlib() {
   SourceModule module_info;
   module_info.path.emplace_back(swift::STDLIB_NAME);
   return GetModule(module_info);
+}
+
+llvm::Error SwiftASTContext::CheckStdlib() const {
+  ThreadSafeASTContext ast = GetASTContext();
+  if (!ast)
+    return llvm::createStringError("invalid swift::ASTContext");
+  swift::ModuleDecl *stdlib = ast->getStdlibModule(/*loadIfAbsent=*/false);
+  if (!stdlib)
+    return llvm::Error::success();
+  if (const char *problem = GetStdlibProblem(*stdlib))
+    return llvm::createStringError(
+        llvm::formatv("the Swift standard library {0}", problem));
+  return llvm::Error::success();
 }
 
 llvm::Expected<swift::ModuleDecl &>
@@ -4953,8 +4785,7 @@ bool SwiftASTContext::LoadLibraryUsingPaths(
   std::string library_fullname;
 
   if (platform_sp) {
-    library_fullname =
-        platform_sp->GetFullNameForDylib(ConstString(library_name)).AsCString(nullptr);
+    library_fullname = platform_sp->GetFullNameForDylib(library_name);
   } else // This is the old way, and we shouldn't use it except on Mac OS
   {
 #ifdef __APPLE__
@@ -5234,7 +5065,7 @@ static swift::Type ConvertSILFunctionTypesToASTFunctionTypes(swift::Type t) {
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       swift::FunctionType::ExtInfo info;
       return swift::Type(
-          swift::FunctionType::get({}, t->getASTContext().TheEmptyTupleType,
+          swift::FunctionType::get({}, {}, t->getASTContext().TheEmptyTupleType,
                                    info));
     }
     return std::nullopt;
@@ -5272,8 +5103,10 @@ CompilerType SwiftASTContext::GetAsClangType(ConstString mangled_name) {
       llvm::dyn_cast_or_null<TypeSystemClang>(type_system_or_err->get());
   if (!clang_ctx)
     return {};
-  DWARFASTParserClang *clang_ast_parser =
-      static_cast<DWARFASTParserClang *>(clang_ctx->GetDWARFParser());
+  auto *clang_ast_parser = llvm::dyn_cast_or_null<DWARFASTParserClang>(
+      plugin::dwarf::DWARFASTParser::GetParser(*clang_ctx));
+  if (!clang_ast_parser)
+    return {};
 
   SymbolContext sc;
   m_module->CalculateSymbolContext(&sc);
@@ -5404,9 +5237,9 @@ SwiftASTContext::ReconstructType(ConstString mangled_typename) {
     if (!super_type)
       break;
     auto super_mangled_typename = super_type.GetMangledTypeName();
-    found_type = swift::Demangle::getTypeForMangling(
-                     **ast_ctx, super_mangled_typename.GetStringRef())
-                     .getPointer();
+    found_type =
+        swift::Demangle::getTypeForMangling(**ast_ctx, super_mangled_typename)
+            .getPointer();
     assert(!found_type || &found_type->getASTContext() == *ast_ctx);
   }
 
@@ -5422,7 +5255,7 @@ SwiftASTContext::ReconstructType(ConstString mangled_typename) {
       CacheDemangledType(mangled_typename, ast_type);
     CompilerType result_type = {weak_from_this(), ast_type};
     LOG_PRINTF(GetLog(LLDBLog::Types), "(\"%s\") -- found %s", mangled_cstr,
-               result_type.GetTypeName().GetCString());
+               result_type.GetTypeName().c_str());
     return ast_type;
   }
 
@@ -5493,7 +5326,8 @@ static SwiftASTContext::TypeOrDecl DeclToTypeOrDecl(swift::Decl *decl) {
     case swift::DeclKind::Module:
     case swift::DeclKind::Missing:
     case swift::DeclKind::MissingMember:
-    case swift::DeclKind::Using:
+    case swift::DeclKind::FileDefault:
+    case swift::DeclKind::HiddenTypeLayoutInfo:
       break;
 
     case swift::DeclKind::InfixOperator:
@@ -6003,6 +5837,14 @@ bool SwiftASTContext::HasFatalErrors(swift::ASTContext *ast_context) {
   return (ast_context && ast_context->Diags.hasFatalErrorOccurred());
 }
 
+bool SwiftASTContext::HasClangModuleLoaderFatalFailure() const {
+  // A module file that failed to load can stay registered with Clang's
+  // ASTReader in a partially loaded state, and any later lookup may read
+  // through it.
+  return m_clangimporter &&
+         m_clangimporter->getClangInstance().hadModuleLoaderFatalFailure();
+}
+
 void SwiftASTContext::PrintDiagnostics(DiagnosticManager &diagnostic_manager,
                                        uint32_t bufferID, uint32_t first_line,
                                        uint32_t last_line) const {
@@ -6083,10 +5925,7 @@ void SwiftASTContextForExpressions::ModulesDidLoad(ModuleList &module_list) {
       // Instead poison the SwiftASTContext so it gets recreated.
       RaiseFatalError(
           "New Swift image added: " + module_sp->GetFileSpec().GetPath() +
-          "ClangImporter needs to be reinitialized.");
-      HEALTH_LOG_PRINTF(
-          "New Swift image added: %s. ClangImporter needs to be reinitialized.",
-          module_sp->GetFileSpec().GetPath().c_str());
+          ". ClangImporter needs to be reinitialized.");
     }
 
     // Scan the dylib for .swiftast sections.
@@ -6109,9 +5948,16 @@ void SwiftASTContext::LogConfiguration(bool repl, bool playground) {
     HEALTH_LOG_PRINTF("  (no AST context)");
     return;
   }
+  // An expression context using explicit modules is expected to have a main
+  // module and a module map. Say so explicitly when they are missing instead
+  // of leaving out the lines.
+  bool is_explicit_expr_ctx =
+      llvm::isa<SwiftASTContextForExpressions>(this) && HasExplicitModules();
   if (m_main_swift_module)
     HEALTH_LOG_PRINTF("  Main module                      : %s",
                       m_main_swift_module.AsCString(""));
+  else if (is_explicit_expr_ctx)
+    HEALTH_LOG_PRINTF("  Main module                      : (none)");
   if (repl)
     HEALTH_LOG_PRINTF("  REPL                             : true");
   if (playground)
@@ -6177,6 +6023,9 @@ void SwiftASTContext::LogConfiguration(bool repl, bool playground) {
                       expr_ctx->m_downgraded_to_implicit_modules
                           ? " (downgraded due to missing files)"
                           : "");
+  if (HasCAS())
+    HEALTH_LOG_PRINTF("  CAS                              : %s",
+                      GetCASOptions().Config.CASPath.c_str());
   const auto *esmm = ast_context->getExplicitSwiftModuleMap();
   const auto *ecmm = ast_context->getExplicitClangModuleMap();
   if (esmm && ecmm) {
@@ -6187,13 +6036,35 @@ void SwiftASTContext::LogConfiguration(bool repl, bool playground) {
       HEALTH_LOG_PRINTF("    %s\t\t: %s", entry.getKey().str().c_str(),
                         entry.getValue().modulePath.c_str());
     // The loader already added all Clang entries to the ExtraArgs below.
+  } else if (is_explicit_expr_ctx) {
+    HEALTH_LOG_PRINTF("  Explicit module map entries      : (none)");
   }
 
   HEALTH_LOG_PRINTF(
       "  Extra clang arguments            : (%llu items)",
       (unsigned long long)clang_importer_options.ExtraArgs.size());
-  for (std::string &extra_arg : clang_importer_options.ExtraArgs)
-    HEALTH_LOG_PRINTF("    %s", extra_arg.c_str());
+  for (const std::string &extra_arg : clang_importer_options.ExtraArgs)
+    LOG_PRINTF(GetLog(LLDBLog::Types), "    %s", extra_arg.c_str());
+  // With explicit modules there is one -fmodule-file per Clang module. In the
+  // health log, pack the arguments into a few long lines, so they don't push
+  // everything else out of its ring buffer and out of the log excerpt in crash
+  // reports. The line length is capped to avoid single huge log messages.
+  constexpr size_t max_line_length = 768;
+  std::string line;
+  for (const std::string &extra_arg : clang_importer_options.ExtraArgs) {
+    if (!line.empty() && line.size() + extra_arg.size() >= max_line_length) {
+      LOG_PRINTF(lldb_private::GetSwiftHealthLog(), "    %s", line.c_str());
+      line.clear();
+    }
+    if (!line.empty())
+      line += ' ';
+    if (llvm::StringRef(extra_arg).contains(' '))
+      line += '"' + extra_arg + '"';
+    else
+      line += extra_arg;
+  }
+  if (!line.empty())
+    LOG_PRINTF(lldb_private::GetSwiftHealthLog(), "    %s", line.c_str());
 
   HEALTH_LOG_PRINTF("  Plugin search options            : (%llu items)",
                     (unsigned long long)ast_context->SearchPathOpts
@@ -6279,8 +6150,7 @@ bool SwiftASTContext::IsArrayType(opaque_compiler_type_t type,
   VALID_OR_RETURN_CHECK_TYPE(type, false, false);
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
-  swift::BoundGenericStructType *struct_type =
-      swift_can_type->getAs<swift::BoundGenericStructType>();
+  swift::StructType *struct_type = swift_can_type->getAs<swift::StructType>();
   if (struct_type) {
     swift::StructDecl *struct_decl = struct_type->getDecl();
     llvm::StringRef name = struct_decl->getName().get();
@@ -6433,13 +6303,11 @@ bool SwiftASTContext::IsPossibleDynamicType(opaque_compiler_type_t type,
   if (!can_type)
     return false;
 
-  if (can_type->getClassOrBoundGenericClass() ||
+  if (can_type->getClassDecl() ||
       can_type->isAnyExistentialType())
     return true;
 
-  if (!IsImportedType(type) &&
-      (swift::isa<swift::EnumType>(can_type) ||
-       swift::isa<swift::BoundGenericEnumType>(can_type)))
+  if (!IsImportedType(type) && swift::isa<swift::EnumType>(can_type))
     return true;
 
   // Dynamic Self types are resolved inside DoArchetypeBindingForType(),
@@ -6459,7 +6327,7 @@ bool SwiftASTContext::IsPossibleDynamicType(opaque_compiler_type_t type,
     return true;
 
   if (auto *bound_type =
-          llvm::dyn_cast<swift::BoundGenericType>(can_type.getPointer())) {
+          llvm::dyn_cast<swift::NominalType>(can_type.getPointer())) {
     for (auto generic_arg : bound_type->getGenericArgs()) {
       if (IsPossibleDynamicType(generic_arg.getPointer(), dynamic_pointee_type,
                                 check_cplusplus, check_objc))
@@ -6607,7 +6475,8 @@ bool SwiftASTContext::GetProtocolTypeInfo(const CompilerType &type,
 CompilerType
 SwiftASTContext::GetTypeRefType(lldb::opaque_compiler_type_t type) {
   if (auto ts = GetTypeSystemSwiftTypeRef())
-    return ts->GetTypeFromMangledTypename(GetMangledTypeName(type));
+    return ts->GetTypeFromMangledTypename(
+        ConstString(GetMangledTypeName(type)));
   return {};
 }
 
@@ -6615,10 +6484,9 @@ SwiftASTContext::GetTypeRefType(lldb::opaque_compiler_type_t type) {
 // Type Completion
 //----------------------------------------------------------------------
 
-ConstString SwiftASTContext::GetTypeName(opaque_compiler_type_t type,
+std::string SwiftASTContext::GetTypeName(opaque_compiler_type_t type,
                                          bool BaseOnly) {
-  VALID_OR_RETURN_CHECK_TYPE(type, ConstString("<invalid Swift context>"),
-                             ConstString("<invalid type>"));
+  VALID_OR_RETURN_CHECK_TYPE(type, "<invalid Swift context>", "<invalid type>");
   std::string type_name;
   swift::Type swift_type(GetSwiftType(type));
 
@@ -6635,7 +6503,7 @@ ConstString SwiftASTContext::GetTypeName(opaque_compiler_type_t type,
   print_options.FullyQualifiedTypes = true;
   print_options.SynthesizeSugarOnTypes = false;
   type_name = normalized_type.getString(print_options);
-  return ConstString(type_name);
+  return type_name;
 }
 
 /// Build a dictionary of Archetype names that appear in \p type.
@@ -6667,11 +6535,10 @@ GetArchetypeNames(swift::Type swift_type, swift::ASTContext &ast_ctx,
   return dict;
 }
 
-ConstString SwiftASTContext::GetDisplayTypeName(opaque_compiler_type_t type,
+std::string SwiftASTContext::GetDisplayTypeName(opaque_compiler_type_t type,
                                                 const SymbolContext *sc) {
-  VALID_OR_RETURN_CHECK_TYPE(type, ConstString("<invalid Swift context>"),
-                             ConstString("<invalid type>"));
-  std::string type_name(GetTypeName(type, false).AsCString(""));
+  VALID_OR_RETURN_CHECK_TYPE(type, "<invalid Swift context>", "<invalid type>");
+  std::string type_name(GetTypeName(type, false));
   if (type) {
     swift::Type swift_type(GetSwiftType(type));
     swift::PrintOptions print_options;
@@ -6684,7 +6551,7 @@ ConstString SwiftASTContext::GetDisplayTypeName(opaque_compiler_type_t type,
     print_options.AlternativeTypeNames = &dict;
     type_name = swift_type.getString(print_options);
   }
-  return ConstString(type_name);
+  return type_name;
 }
 
 uint32_t
@@ -6723,6 +6590,7 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
   case swift::TypeKind::ExistentialArchetype:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::PrimaryArchetype:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
@@ -6775,7 +6643,7 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
     // Don't recurse into the array *element* type.
     return swift_flags;
   case swift::TypeKind::BuiltinBorrow:
-    swift_flags |= eTypeIsBuiltIn;
+    swift_flags |= eTypeIsBuiltIn | eTypeHasChildren;
     return swift_flags;
   case swift::TypeKind::BuiltinVector:
     // TODO: OR in eTypeIsFloat or eTypeIsInteger as needed
@@ -6791,8 +6659,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
     swift_flags |= ToCompilerType(swift_can_type->getReferenceStorageReferent())
                        .GetTypeInfo(pointee_or_element_clang_type);
     break;
-  case swift::TypeKind::BoundGenericEnum:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Enum: {
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
     if (cached_enum_info)
@@ -6801,8 +6667,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
       swift_flags |= eTypeIsEnumeration;
   } break;
 
-  case swift::TypeKind::BoundGenericStruct:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Struct:
     if (auto *ndecl = swift_can_type.getAnyNominal()) {
       if (llvm::dyn_cast_or_null<clang::EnumDecl>(ndecl->getClangDecl())) {
@@ -6818,7 +6682,7 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
           StringRef name = ndecl->getNameStr();
           if (name.starts_with("UInt") || name.starts_with("Int"))
             swift_flags |= eTypeIsScalar | eTypeIsInteger | eTypeHasValue;
-          else if (name.starts_with("Float"))
+          else if (name.starts_with("Float") || name == "Double")
             swift_flags |= eTypeIsScalar | eTypeIsFloat | eTypeHasValue;
         }
     }
@@ -6826,8 +6690,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
     swift_flags |= eTypeHasChildren | eTypeIsStructUnion;
     break;
 
-  case swift::TypeKind::BoundGenericClass:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Class:
     swift_flags |= eTypeHasChildren | eTypeIsClass | eTypeHasValue |
                    eTypeInstanceIsPointer;
@@ -6908,6 +6770,7 @@ lldb::TypeClass SwiftASTContext::GetTypeClass(opaque_compiler_type_t type) {
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
   case swift::TypeKind::SILMoveOnlyWrapped:
@@ -6937,13 +6800,10 @@ lldb::TypeClass SwiftASTContext::GetTypeClass(opaque_compiler_type_t type) {
     return ToCompilerType(swift_can_type->getReferenceStorageReferent())
         .GetTypeClass();
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
     return lldb::eTypeClassUnion;
   case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct:
     return lldb::eTypeClassStruct;
   case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
     return lldb::eTypeClassClass;
   case swift::TypeKind::GenericTypeParam:
   case swift::TypeKind::DependentMember:
@@ -7003,8 +6863,8 @@ SwiftASTContext::GetArrayElementType(opaque_compiler_type_t type,
   // ContiguousArray<T>
   // Slice<T>
   // Treat them as arrays for convenience sake.
-  swift::BoundGenericStructType *boundGenericStructType(
-      swift_type->getAs<swift::BoundGenericStructType>());
+  swift::StructType *boundGenericStructType(
+      swift_type->getAs<swift::StructType>());
   if (boundGenericStructType) {
     auto args = boundGenericStructType->getGenericArgs();
     swift::StructDecl *decl = boundGenericStructType->getDecl();
@@ -7205,9 +7065,9 @@ CompilerType SwiftASTContext::GetUnboundType(opaque_compiler_type_t type) {
   VALID_OR_RETURN_CHECK_TYPE(type, CompilerType(), CompilerType());
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
-  swift::BoundGenericType *bound_generic_type =
-      swift_can_type->getAs<swift::BoundGenericType>();
-  if (bound_generic_type) {
+  swift::NominalType *bound_generic_type =
+      swift_can_type->getAs<swift::NominalType>();
+  if (bound_generic_type && bound_generic_type->hasGenericArgs()) {
     swift::NominalTypeDecl *nominal_type_decl = bound_generic_type->getDecl();
     if (nominal_type_decl)
       return ToCompilerType({nominal_type_decl->getDeclaredType()});
@@ -7276,7 +7136,7 @@ SwiftASTContext::GetBitSize(opaque_compiler_type_t type,
     swift::CanType swift_bound_type(GetCanonicalSwiftType(bound_type));
     if (!swift_bound_type || swift_bound_type->hasTypeParameter())
       return llvm::createStringError("Cannot canonicalize: %s",
-                                     bound_type.GetTypeName().AsCString(""));
+                                     bound_type.GetTypeName().c_str());
 
     // Note that the bound type may be in a different AST context.
     auto size_or_err = bound_type.GetBitSize(exe_scope);
@@ -7332,7 +7192,7 @@ SwiftASTContext::GetByteStride(opaque_compiler_type_t type,
     swift::CanType swift_bound_type(GetCanonicalSwiftType(bound_type));
     if (swift_bound_type && swift_bound_type->hasTypeParameter()) {
       LOG_PRINTF(GetLog(LLDBLog::Types), "Can't bind type: %s",
-                 bound_type.GetTypeName().AsCString(""));
+                 bound_type.GetTypeName().c_str());
       return {};
     }
 
@@ -7374,7 +7234,7 @@ SwiftASTContext::GetTypeBitAlign(opaque_compiler_type_t type,
     swift::CanType swift_bound_type(GetCanonicalSwiftType(bound_type));
     if (swift_bound_type && swift_bound_type->hasTypeParameter()) {
       LOG_PRINTF(GetLog(LLDBLog::Types), "Can't bind type: %s",
-                 bound_type.GetTypeName().AsCString(""));
+                 bound_type.GetTypeName().c_str());
       return {};
 
     }
@@ -7421,6 +7281,7 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
   case swift::TypeKind::SILPack:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
   case swift::TypeKind::SILMoveOnlyWrapped:
@@ -7448,7 +7309,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
   case swift::TypeKind::BuiltinUnsafeValueBuffer:
   case swift::TypeKind::BuiltinBridgeObject:
   case swift::TypeKind::Class: // Classes are pointers in swift...
-  case swift::TypeKind::BoundGenericClass:
   case swift::TypeKind::GenericTypeParam:
   case swift::TypeKind::DependentMember:
   case swift::TypeKind::Integer:
@@ -7476,7 +7336,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
     return lldb::eEncodingUint;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
     break;
 
   case swift::TypeKind::Struct:
@@ -7487,7 +7346,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
   case swift::TypeKind::LValue:
     return lldb::eEncodingUint;
   case swift::TypeKind::UnboundGeneric:
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::DynamicSelf:
     break;
 
@@ -7554,6 +7412,7 @@ SwiftASTContext::GetNumChildren(opaque_compiler_type_t type,
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::PrimaryArchetype:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
@@ -7573,19 +7432,16 @@ SwiftASTContext::GetNumChildren(opaque_compiler_type_t type,
         .GetNumChildren(omit_empty_base_classes, exe_ctx);
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     return 0;
 
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinFixedArray:
   case swift::TypeKind::Struct:
   case swift::TypeKind::Tuple:
     return GetNumFields(type);
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
-    auto class_decl = swift_can_type->getClassOrBoundGenericClass();
+  case swift::TypeKind::Class: {
+    auto class_decl = swift_can_type->getClassDecl();
     return (class_decl->hasSuperclass() ? 1 : 0) + GetNumFields(type);
   }
 
@@ -7611,7 +7467,7 @@ SwiftASTContext::GetNumChildren(opaque_compiler_type_t type,
       return num_pointee_children;
     // If this type points to a simple type (or to a class), then it
     // has 1 child.
-    if (*num_pointee_children == 0 || deref_type->getClassOrBoundGenericClass())
+    if (*num_pointee_children == 0 || deref_type->getClassDecl())
       return 1;
     return num_pointee_children;
   } break;
@@ -7639,7 +7495,7 @@ SwiftASTContext::GetNumDirectBaseClasses(opaque_compiler_type_t opaque_type) {
     return 0;
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(opaque_type));
-  swift::ClassDecl *class_decl = swift_can_type->getClassOrBoundGenericClass();
+  swift::ClassDecl *class_decl = swift_can_type->getClassDecl();
   if (class_decl) {
     if (class_decl->hasSuperclass())
       return 1;
@@ -7688,6 +7544,7 @@ uint32_t SwiftASTContext::GetNumFields(opaque_compiler_type_t type,
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
   case swift::TypeKind::SILFunction:
@@ -7709,7 +7566,6 @@ uint32_t SwiftASTContext::GetNumFields(opaque_compiler_type_t type,
     break;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     return 0;
 
@@ -7721,9 +7577,7 @@ uint32_t SwiftASTContext::GetNumFields(opaque_compiler_type_t type,
         .value_or(0);
 
   case swift::TypeKind::Struct:
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Class: {
     auto nominal = swift_can_type->getAnyNominal();
     // Imported unions don't have stored properties.
     if (auto *ntd =
@@ -7779,7 +7633,7 @@ CompilerType SwiftASTContext::GetDirectBaseClassAtIndex(
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(opaque_type));
   swift::ClassDecl *class_decl =
-      swift_can_type->getClassOrBoundGenericClass();
+      swift_can_type->getClassDecl();
   if (class_decl) {
     swift::Type base_class_type = class_decl->getSuperclass();
     if (base_class_type)
@@ -7812,9 +7666,9 @@ static std::string GetTupleElementName(const swift::TupleType *tuple_type,
 /// Retrieve the printable name of a type referenced as a superclass.
 std::string
 SwiftASTContext::GetSuperclassName(const CompilerType &superclass_type) {
-  return GetUnboundType(superclass_type.GetOpaqueQualType())
-      .GetTypeName()
-      .AsCString("<no type name>");
+  std::string name =
+      GetUnboundType(superclass_type.GetOpaqueQualType()).GetTypeName();
+  return name.empty() ? "<no type name>" : name;
 }
 
 /// Retrieve the type and name of a child of an existential type.
@@ -7921,6 +7775,7 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
   case swift::TypeKind::SILFunction:
@@ -7943,7 +7798,6 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     break;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     break;
 
@@ -7973,9 +7827,8 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     return ToCompilerType(fixed_array->getElementType());
   }
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
-    auto class_decl = swift_can_type->getClassOrBoundGenericClass();
+  case swift::TypeKind::Class: {
+    auto class_decl = swift_can_type->getClassDecl();
     if (class_decl->hasSuperclass()) {
       if (idx == 0) {
         swift::Type superclass_swift_type = swift_can_type->getSuperclass();
@@ -8003,8 +7856,7 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     LLVM_FALLTHROUGH;
   }
 
-  case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Struct: {
     auto nominal = swift_can_type->getAnyNominal();
     auto stored_properties = GetStoredProperties(nominal);
     if (idx >= stored_properties.size())
@@ -8099,9 +7951,6 @@ uint32_t SwiftASTContext::GetNumPointeeChildren(opaque_compiler_type_t type) {
 
   const swift::TypeKind type_kind = swift_can_type->getKind();
   switch (type_kind) {
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericEnum:
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinDefaultActorStorage:
   case swift::TypeKind::BuiltinExecutor:
   case swift::TypeKind::BuiltinFixedArray:
@@ -8139,6 +7988,7 @@ uint32_t SwiftASTContext::GetNumPointeeChildren(opaque_compiler_type_t type) {
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::PrimaryArchetype:
   case swift::TypeKind::Protocol:
   case swift::TypeKind::ProtocolComposition:
@@ -8191,7 +8041,7 @@ static std::optional<uint64_t> GetInstanceVariableOffset_Metadata(
     StringRef ivar_name, const CompilerType &ivar_type) {
   llvm::SmallString<1> m_description;
   LOG_PRINTF(GetLog(LLDBLog::Types), "ivar_name = %s, type = %s",
-             ivar_name.str().c_str(), type.GetTypeName().AsCString(""));
+             ivar_name.str().c_str(), type.GetTypeName().c_str());
 
   Process *process = exe_ctx->GetProcessPtr();
   if (!process) {
@@ -8236,15 +8086,17 @@ GetInstanceVariableOffset(ValueObject *valobj, ExecutionContext *exe_ctx,
                                             ivar_name, ivar_type);
 }
 
-llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
+llvm::Expected<ChildTypeInfo> SwiftASTContext::GetChildAtIndex(
     opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
     bool transparent_pointers, bool omit_empty_base_classes,
-    bool ignore_array_bounds, std::string &child_name,
-    uint32_t &child_byte_size, int32_t &child_byte_offset,
-    uint32_t &child_bitfield_bit_size, uint32_t &child_bitfield_bit_offset,
-    bool &child_is_base_class, bool &child_is_deref_of_parent,
-    ValueObject *valobj, uint64_t &language_flags) {
-  VALID_OR_RETURN_CHECK_TYPE(type, CompilerType(), CompilerType());
+    bool ignore_array_bounds, ValueObject *valobj) {
+  VALID_OR_RETURN_CHECK_TYPE(type, ChildTypeInfo(), ChildTypeInfo());
+
+  ChildTypeInfo child;
+  auto with_type = [&child](CompilerType child_type) {
+    child.type = child_type;
+    return std::move(child);
+  };
 
   auto get_type_size = [&exe_ctx](CompilerType type) {
     auto *exe_scope =
@@ -8252,7 +8104,6 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     return type.GetByteSize(exe_scope);
   };
 
-  language_flags = 0;
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
   ThreadSafeASTContext ast_ctx = GetASTContext();
   assert(&swift_can_type->getASTContext() == *ast_ctx);
@@ -8299,6 +8150,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::PrimaryArchetype:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
@@ -8318,27 +8170,19 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
   case swift::TypeKind::UnownedStorage:
   case swift::TypeKind::WeakStorage:
     return ToCompilerType(swift_can_type->getReferenceStorageReferent())
-        .GetChildCompilerTypeAtIndex(
-            exe_ctx, idx, transparent_pointers, omit_empty_base_classes,
-            ignore_array_bounds, child_name, child_byte_size, child_byte_offset,
-            child_bitfield_bit_size, child_bitfield_bit_offset,
-            child_is_base_class, child_is_deref_of_parent, valobj,
-            language_flags);
+        .GetChildAtIndex(exe_ctx, idx, transparent_pointers,
+                         omit_empty_base_classes, ignore_array_bounds, valobj);
 
-  case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum: {
+  case swift::TypeKind::Enum: {
     ExecutionContextScope *exe_scope = nullptr;
     if (exe_ctx)
       exe_scope = exe_ctx->GetBestExecutionContextScope();
     if (exe_scope)
       if (auto *runtime =
               SwiftLanguageRuntime::Get(exe_scope->CalculateProcess()))
-        return runtime->GetChildCompilerTypeAtIndex(
+        return runtime->GetChildAtIndex(
             {weak_from_this(), type}, idx, transparent_pointers,
-            omit_empty_base_classes, ignore_array_bounds, child_name,
-            child_byte_size, child_byte_offset, child_bitfield_bit_size,
-            child_bitfield_bit_offset, child_is_base_class,
-            child_is_deref_of_parent, valobj, language_flags);
+            omit_empty_base_classes, ignore_array_bounds, valobj);
     return llvm::createStringError("cannot project enum type without process");
 
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
@@ -8346,24 +8190,20 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         idx < cached_enum_info->GetNumElementsWithPayload()) {
       const SwiftEnumDescriptor::ElementInfo *element_info =
           cached_enum_info->GetElementWithPayloadAtIndex(idx);
-      child_name.assign(element_info->name.GetCString());
+      child.name.assign(element_info->name.GetCString());
       auto size_or_err = get_type_size(element_info->payload_type);
       if (!size_or_err)
         return llvm::joinErrors(
             llvm::createStringError("could not get size for enum element " +
                                     llvm::Twine(idx)),
             size_or_err.takeError());
-      child_byte_size = *size_or_err;
-      child_byte_offset = 0;
-      child_bitfield_bit_size = 0;
-      child_bitfield_bit_offset = 0;
-      child_is_base_class = false;
-      child_is_deref_of_parent = false;
+      child.byte_size = *size_or_err;
       if (element_info->is_indirect) {
-        language_flags |= LanguageFlags::eIsIndirectEnumCase;
-        return ToCompilerType(ast_ctx->TheRawPointerType.getPointer());
+        child.language_flags |= LanguageFlags::eIsIndirectEnumCase;
+        return with_type(
+            ToCompilerType(ast_ctx->TheRawPointerType.getPointer()));
       } else
-        return element_info->payload_type;
+        return with_type(element_info->payload_type);
     }
   } break;
 
@@ -8372,36 +8212,32 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     if (idx >= tuple_type->getNumElements())
       break;
 
-    const auto &child = tuple_type->getElement(idx);
+    const auto &element = tuple_type->getElement(idx);
 
     // Format the integer.
     llvm::SmallString<16> printed_idx;
     llvm::raw_svector_ostream(printed_idx) << idx;
-    child_name = GetTupleElementName(tuple_type, idx, printed_idx);
+    child.name = GetTupleElementName(tuple_type, idx, printed_idx);
 
-    CompilerType child_type = ToCompilerType(child.getType().getPointer());
+    CompilerType child_type = ToCompilerType(element.getType().getPointer());
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
           llvm::createStringError("could not get size for tuple element " +
-                                  child_name),
+                                  child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     std::optional<uint64_t> offset = GetInstanceVariableOffset(
         valobj, exe_ctx, compiler_type, printed_idx.c_str(), child_type);
     if (!offset)
       return llvm::createStringError("could not get offset for tuple element " +
-                                     child_name);
+                                     child.name);
 
-    child_byte_offset = *offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
+    child.byte_offset = *offset;
 
-    return child_type;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::BuiltinFixedArray: {
@@ -8414,34 +8250,29 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
       break;
 
     CompilerType child_type = ToCompilerType(fixed_array->getElementType());
-    llvm::raw_string_ostream(child_name) << idx;
+    llvm::raw_string_ostream(child.name) << idx;
 
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
           llvm::createStringError("could not get size of fixes array element " +
-                                  child_name),
+                                  child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     // FIXME: This is *not* generally correct, but there is no
     // reflection metadata yet.
-    uint64_t offset = idx * child_byte_size;
+    uint64_t offset = idx * child.byte_size;
 
     // FIXME: Are there sub-byte strides?
-    child_byte_offset = offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
+    child.byte_offset = offset;
 
-    return child_type;
+    return with_type(child_type);
   }
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
-    auto class_decl = swift_can_type->getClassOrBoundGenericClass();
+  case swift::TypeKind::Class: {
+    auto class_decl = swift_can_type->getClassDecl();
     // Child 0 is the superclass, if there is one.
     if (class_decl->hasSuperclass()) {
       if (idx == 0) {
@@ -8449,21 +8280,16 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         CompilerType superclass_type =
             ToCompilerType(superclass_swift_type.getPointer());
 
-        child_name = GetSuperclassName(superclass_type);
+        child.name = GetSuperclassName(superclass_type);
         auto size_or_err = get_type_size(superclass_type);
         if (!size_or_err)
           return llvm::joinErrors(
               llvm::createStringError("could not get size of super class"),
               size_or_err.takeError());
-        child_byte_size = *size_or_err;
-        child_is_base_class = true;
-        child_is_deref_of_parent = false;
+        child.byte_size = *size_or_err;
+        child.is_base_class = true;
 
-        child_byte_offset = 0;
-        child_bitfield_bit_size = 0;
-        child_bitfield_bit_offset = 0;
-
-        return superclass_type;
+        return with_type(superclass_type);
       }
 
       // Adjust the index to refer into the stored properties.
@@ -8472,8 +8298,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     LLVM_FALLTHROUGH;
   }
 
-  case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Struct: {
     auto nominal = swift_can_type->getAnyNominal();
 
     // Imported unions don't have stored properties, iterate over the
@@ -8493,23 +8318,18 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
 
             CompilerType child_type =
                 ToCompilerType(VD->getTypeInContext().getPointer());
-            child_name = VD->getNameStr().str();
+            child.name = VD->getNameStr().str();
             auto size_or_err = get_type_size(child_type);
             if (!size_or_err)
               return llvm::joinErrors(
                   llvm::createStringError("could not get size of field " +
-                                          child_name),
+                                          child.name),
                   size_or_err.takeError());
-            child_byte_size = *size_or_err;
-            child_is_base_class = false;
-            child_is_deref_of_parent = false;
-            child_byte_offset = 0;
-            child_bitfield_bit_size = 0;
-            child_bitfield_bit_offset = 0;
-            return child_type;
+            child.byte_size = *size_or_err;
+            return with_type(child_type);
           }
           return llvm::createStringError("could not get size of field " +
-                                         child_name);
+                                         child.name);
         }
 
     auto stored_properties = GetStoredProperties(nominal);
@@ -8522,27 +8342,22 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         property);
 
     CompilerType child_type = ToCompilerType(child_swift_type.getPointer());
-    child_name = property->getBaseName().userFacingName().str();
+    child.name = property->getBaseName().userFacingName().str();
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
-          llvm::createStringError("could not get size of field " +
-                                  child_name),
+          llvm::createStringError("could not get size of field " + child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     std::optional<uint64_t> offset = GetInstanceVariableOffset(
-        valobj, exe_ctx, compiler_type, child_name.c_str(), child_type);
+        valobj, exe_ctx, compiler_type, child.name.c_str(), child_type);
     if (!offset)
       return llvm::createStringError("could not get offset of field " +
-                                     child_name);
-    child_byte_offset = *offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
-    return child_type;
+                                     child.name);
+    child.byte_offset = *offset;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::Protocol:
@@ -8560,7 +8375,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     if (!GetASTContext())
       return llvm::createStringError("no ast context");
 
-    std::tie(child_type, child_name) = GetExistentialTypeChild(
+    std::tie(child_type, child.name) = GetExistentialTypeChild(
         *this, **ast_ctx, compiler_type, protocol_info, idx);
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
@@ -8568,14 +8383,10 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
           llvm::createStringError("could not get size of field " +
                                   llvm::Twine(idx)),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_byte_offset = idx * child_byte_size;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
+    child.byte_offset = idx * child.byte_size;
 
-    return child_type;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::LValue:
@@ -8584,10 +8395,10 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
                   .value_or(0)) {
       CompilerType pointee_clang_type(GetNonReferenceType(type));
       Flags pointee_clang_type_flags(pointee_clang_type.GetTypeInfo());
-      const char *parent_name = valobj ? valobj->GetName().GetCString() : NULL;
-      if (parent_name) {
-        child_name.assign(1, '&');
-        child_name += parent_name;
+      llvm::StringRef parent_name = valobj ? valobj->GetName() : "";
+      if (!parent_name.empty()) {
+        child.name.assign(1, '&');
+        child.name += parent_name;
       }
 
       // We have a pointer to a simple type
@@ -8597,9 +8408,8 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
           return llvm::joinErrors(
               llvm::createStringError("could not get size of lvalue"),
               size_or_err.takeError());
-        child_byte_size = *size_or_err;
-        child_byte_offset = 0;
-        return pointee_clang_type;
+        child.byte_size = *size_or_err;
+        return with_type(pointee_clang_type);
       }
     }
     break;
@@ -8612,7 +8422,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     assert(false && "Not a canonical type");
     break;
   }
-  return CompilerType();
+  return child;
 }
 
 // Look for a child member (doesn't include base classes, but it does
@@ -8699,6 +8509,7 @@ size_t SwiftASTContext::GetIndexOfChildMemberWithName(
     case swift::TypeKind::PackExpansion:
     case swift::TypeKind::ParameterizedProtocol:
     case swift::TypeKind::Placeholder:
+    case swift::TypeKind::Hole:
     case swift::TypeKind::PrimaryArchetype:
     case swift::TypeKind::SILBlockStorage:
     case swift::TypeKind::SILBox:
@@ -8724,8 +8535,7 @@ size_t SwiftASTContext::GetIndexOfChildMemberWithName(
     case swift::TypeKind::DependentMember:
       break;
 
-    case swift::TypeKind::Enum:
-    case swift::TypeKind::BoundGenericEnum: {
+    case swift::TypeKind::Enum: {
       return 0;
       SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
       if (cached_enum_info) {
@@ -8784,9 +8594,7 @@ size_t SwiftASTContext::GetIndexOfChildMemberWithName(
     }
 
     case swift::TypeKind::Struct:
-    case swift::TypeKind::Class:
-    case swift::TypeKind::BoundGenericClass:
-    case swift::TypeKind::BoundGenericStruct: {
+    case swift::TypeKind::Class: {
       auto nominal = swift_can_type->getAnyNominal();
       auto stored_properties = GetStoredProperties(nominal);
       auto class_decl = llvm::dyn_cast<swift::ClassDecl>(nominal);
@@ -8887,12 +8695,12 @@ size_t SwiftASTContext::GetNumTemplateArguments(opaque_compiler_type_t type,
         nominal_type_decl->getGenericParams();
     return generic_param_list->getParams().size();
   } break;
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericStruct:
-  case swift::TypeKind::BoundGenericEnum: {
-    swift::BoundGenericType *bound_generic_type =
-        swift_can_type->castTo<swift::BoundGenericType>();
-    return bound_generic_type->getGenericArgs().size();
+  case swift::TypeKind::Class:
+  case swift::TypeKind::Struct:
+  case swift::TypeKind::Enum: {
+    swift::NominalType *nominal_type =
+        swift_can_type->castTo<swift::NominalType>();
+    return nominal_type->getGenericArgs().size();
   }
   default:
     break;
@@ -8958,7 +8766,7 @@ SwiftASTContext::GetGenericArgumentKind(opaque_compiler_type_t type,
   if (swift_can_type->getAs<swift::UnboundGenericType>())
     return eUnboundGenericKindType;
   if (auto *bound_generic_type =
-          swift_can_type->getAs<swift::BoundGenericType>())
+          swift_can_type->getAs<swift::NominalType>())
     if (idx < bound_generic_type->getGenericArgs().size())
       return eBoundGenericKindType;
 
@@ -8972,7 +8780,7 @@ CompilerType SwiftASTContext::GetBoundGenericType(opaque_compiler_type_t type,
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
   assert(&swift_can_type->getASTContext() == *GetASTContext());
   if (auto *bound_generic_type =
-          swift_can_type->getAs<swift::BoundGenericType>())
+          swift_can_type->getAs<swift::NominalType>())
     if (idx < bound_generic_type->getGenericArgs().size())
       return ToCompilerType(
           {bound_generic_type->getGenericArgs()[idx].getPointer()});
@@ -9088,7 +8896,6 @@ bool SwiftASTContext::DumpTypeValue(
 
   const swift::TypeKind type_kind = swift_can_type->getKind();
   switch (type_kind) {
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinBorrow:
   case swift::TypeKind::BuiltinDefaultActorStorage:
   case swift::TypeKind::BuiltinExecutor:
@@ -9116,6 +8923,7 @@ bool SwiftASTContext::DumpTypeValue(
   case swift::TypeKind::PackExpansion:
   case swift::TypeKind::ParameterizedProtocol:
   case swift::TypeKind::Placeholder:
+  case swift::TypeKind::Hole:
   case swift::TypeKind::ProtocolComposition:
   case swift::TypeKind::SILBlockStorage:
   case swift::TypeKind::SILBox:
@@ -9132,7 +8940,6 @@ bool SwiftASTContext::DumpTypeValue(
     break;
 
   case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
     // If we have a class that is in a variable then it is a pointer,
     // else if it is a base class, it has no value.
     if (is_base_class)
@@ -9226,8 +9033,7 @@ bool SwiftASTContext::DumpTypeValue(
         .DumpTypeValue(&s, format, data, byte_offset, byte_size,
                        bitfield_bit_size, bitfield_bit_offset, exe_scope,
                        is_base_class);
-  case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum: {
+  case swift::TypeKind::Enum: {
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
     if (cached_enum_info) {
       auto enum_elem_info = cached_enum_info->GetElementFromData(data, true);
@@ -9260,6 +9066,23 @@ bool SwiftASTContext::DumpTypeValue(
     break;
   }
 
+  return false;
+}
+
+bool SwiftASTContext::IsForeignReferenceType(opaque_compiler_type_t type) {
+  VALID_OR_RETURN_CHECK_TYPE(type, false, false);
+  if (swift::Type swift_type = GetSwiftType(type))
+    if (auto *class_decl = swift_type->getClassDecl())
+      return class_decl->isForeignReferenceType();
+  return false;
+}
+
+bool SwiftASTContext::IsCFType(opaque_compiler_type_t type) {
+  VALID_OR_RETURN_CHECK_TYPE(type, false, false);
+  if (swift::Type swift_type = GetSwiftType(type))
+    if (auto *class_decl = swift_type->getClassDecl())
+      return class_decl->getForeignClassKind() ==
+             swift::ClassDecl::ForeignKind::CFType;
   return false;
 }
 
@@ -9298,7 +9121,8 @@ bool SwiftASTContext::IsImportedType(opaque_compiler_type_t type,
           *original_type = CompilerType(
               TypeSystemClang::GetASTContext(&type_decl->getASTContext())
                   ->weak_from_this(),
-              clang::QualType::getFromOpaquePtr(type_decl->getTypeForDecl())
+              type_decl->getASTContext()
+                  .getTypeDeclType(type_decl)
                   .getAsOpaquePtr());
         } else {
           // TODO: any more cases that we care about?
@@ -9328,7 +9152,8 @@ CompilerType SwiftASTContext::ConvertClangTypeToSwiftType(
   if (!typeref_type)
     return {};
 
-  auto ast_type = ReconstructType(typeref_type.GetMangledTypeName());
+  auto ast_type =
+      ReconstructType(ConstString(typeref_type.GetMangledTypeName()));
   if (!ast_type) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Types), ast_type.takeError(),
                    "[SwiftASTContext::ConvertClangTypeToSwiftType] Could not "
@@ -9534,15 +9359,6 @@ void SwiftASTContext::DumpTypeDescription(opaque_compiler_type_t type,
       if (buffer.empty() == false)
         s->Printf("%s\n", buffer.c_str());
     } break;
-    case swift::TypeKind::BoundGenericClass:
-    case swift::TypeKind::BoundGenericEnum:
-    case swift::TypeKind::BoundGenericStruct: {
-      swift::BoundGenericType *bound_generic_type =
-          swift_can_type->castTo<swift::BoundGenericType>();
-      swift::NominalTypeDecl *nominal_type_decl = bound_generic_type->getDecl();
-      PrintSwiftNominalType(nominal_type_decl, s, print_help_if_available,
-                            print_extensions_if_available);
-    } break;
     case swift::TypeKind::BuiltinInteger: {
       swift::BuiltinIntegerType *builtin_integer_type =
           swift_can_type->castTo<swift::BuiltinIntegerType>();
@@ -9602,12 +9418,6 @@ void SwiftASTContext::DumpTypeDescription(opaque_compiler_type_t type,
 
   if (s->GetWrittenBytes() == initial_written_bytes)
     s->Printf("<could not resolve type>");
-}
-
-plugin::dwarf::DWARFASTParser *SwiftASTContext::GetDWARFParser() {
-  if (auto ts = GetTypeSystemSwiftTypeRef())
-    return ts->GetDWARFParser();
-  return nullptr;
 }
 
 lldb::TargetWP SwiftASTContext::GetTargetWP() const {
@@ -9990,7 +9800,9 @@ loadPCHFromCAS(llvm::cas::ObjectStore &m_cas, llvm::cas::ActionCache &m_cache,
   }
   if (!*proxy)
     return nullptr;
-  return (*proxy)->getMemoryBuffer();
+  // The PCH is handed to a filesystem that the ASTContext keeps, so it has to
+  // stay readable after the CAS is released.
+  return (*proxy)->getStandaloneMemoryBuffer(maybe_id);
 }
 
 void SwiftASTContext::ConfigureBridgingHeader(const SymbolContext &sc) {
@@ -10060,12 +9872,33 @@ void SwiftASTContext::ConfigureBridgingHeader(const SymbolContext &sc) {
   }
 }
 
+void SwiftASTContext::LogStdlibState() {
+  // Don't create an ASTContext just for logging.
+  if (!m_ast_context_up)
+    return;
+  ThreadSafeASTContext ast = GetASTContext();
+  if (!ast)
+    return;
+  swift::ModuleDecl *stdlib = ast->getStdlibModule(/*loadIfAbsent=*/false);
+  if (!stdlib) {
+    HEALTH_LOG_PRINTF("Swift stdlib: not loaded");
+    return;
+  }
+  StreamString ss;
+  for (const swift::FileUnit *file_unit : stdlib->getFiles())
+    DescribeFileUnit(ss, file_unit);
+  const char *problem = GetStdlibProblem(*stdlib);
+  HEALTH_LOG_PRINTF("Swift stdlib: %s {%s}", problem ? problem : "loaded",
+                    ss.GetData());
+}
+
 llvm::Error SwiftASTContext::GetCompileUnitImportsImpl(
     const SymbolContext &sc, lldb::ProcessSP process_sp,
     llvm::SmallVectorImpl<swift::AttributedImport<swift::ImportedModule>>
         *modules) {
   CompileUnit *compile_unit = sc.comp_unit;
-  if (compile_unit && compile_unit->GetModule())
+  bool first_import = false;
+  if (compile_unit && compile_unit->GetModule()) {
     // Check the cache if this compile unit's imports were previously
     // requested.  If the caller didn't request the list of imported
     // modules then there is nothing left to do for subsequent
@@ -10074,10 +9907,18 @@ llvm::Error SwiftASTContext::GetCompileUnitImportsImpl(
     // unconditionally return true does not matter because the only
     // way to get here is through void PerformCompileUnitImports(),
     // which discards the return value.
-    if (!m_cu_imports.insert(GetCUSignature(*compile_unit)).second)
-      // List of imports isn't requested and we already processed this CU?
-      if (!modules)
-        return llvm::Error::success();
+    first_import = m_cu_imports.insert(GetCUSignature(*compile_unit)).second;
+    // List of imports isn't requested and we already processed this CU?
+    if (!first_import && !modules)
+      return llvm::Error::success();
+  }
+
+  // Log the stdlib once per CU, on the error paths too: a failed import can
+  // leave behind an unusable stdlib that only causes trouble much later.
+  auto log_stdlib = llvm::scope_exit([&] {
+    if (first_import)
+      LogStdlibState();
+  });
 
   bool loaded_stdlib = false;
   if (compile_unit && compile_unit->GetLanguage() == lldb::eLanguageTypeSwift) {
@@ -10151,8 +9992,14 @@ llvm::Error SwiftASTContext::GetCompileUnitImportsImpl(
 
       auto loaded_module = LoadOneModule(module, *this, process_sp,
                                          /*import_dylibs=*/false);
-      if (!loaded_module)
+      if (!loaded_module) {
+        std::string module_name = llvm::join(module.path, ".");
+        std::string cu_path = compile_unit->GetPrimaryFile().GetPath();
+        HEALTH_LOG_PRINTF(
+            "Failed to import \"%s\" for %s, skipping the remaining imports",
+            module_name.c_str(), cu_path.c_str());
         return loaded_module.takeError();
+      }
 
       if (module.path.size() &&
           module.path.front().GetStringRef() == swift::STDLIB_NAME)

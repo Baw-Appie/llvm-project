@@ -3,6 +3,7 @@ Provides definitions for various lldb test categories
 """
 
 # System modules
+import platform
 import sys
 
 # Third-party modules
@@ -16,7 +17,7 @@ debug_info_categories = {
     "dwarf": True,
     "dwo": True,
     "dsym": True,
-    "pdb": False,
+    "pdb": True,
     "gmodules": False,
 }
 
@@ -27,11 +28,16 @@ swift_module_importer_categories = {
 
 embedded_swift_categories = {
     "swift": True,
-    "swiftembed": True,
+    "swiftembed": platform.system() != "Windows",
+}
+
+swift_dwarf_validation_categories = {
+    "dwarfvalidation": True,
 }
 
 all_categories = {
     "basic_process": "Basic process execution sniff tests.",
+    "clike": "The typesystem_clike variant copy with symbols.experimental.enable-typesystem-clike on",
     "cmdline": "Tests related to the LLDB command-line interface",
     "dataformatters": "Tests related to the type command and the data formatters subsystem",
     "debugserver": "Debugserver tests",
@@ -58,11 +64,15 @@ all_categories = {
     "std-module": "Tests related to importing the std module",
     "stresstest": "Tests related to stressing lldb limits",
     "swiftmaccatalyst": "Tests which require swift maccatalyst stdlib support",
+    "typesystem-clang": "Tests that only work with the legacy TypeSystemClang",
+    "typesystem-clike": "Tests that exercise the experimental TypeSystemClike",
     "watchpoint": "Watchpoint-related tests",
     "clang": "Tests run with the Swift ClangImporter+DWARFImporter",
     "noclang": "Tests run with the Swift DWARFImporter",
     "swiftembed": "Tests are compiled as embedded Swift",
     "swift": "Tests are compiled as normal Swift",
+    "dwarfvalidation": "Tests run comparing Swift type layout computed from "
+    "reflection metadata and from DWARF",
 }
 
 

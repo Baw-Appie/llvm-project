@@ -8,9 +8,9 @@ class TestSwiftMacCatalystFramework(TestBase):
 
     NO_DEBUG_INFO_TESTCASE = True
 
-    @swiftTest
+    @swiftClangImporterTest
     @skipIf(macos_version=["<", "26"])
-    @skipUnlessDarwin
+    @requireDarwin
     @skipIfDarwinEmbedded
     def test(self):
         """A macCatalyst (arm64-apple-ios-macabi) executable that loads a plain

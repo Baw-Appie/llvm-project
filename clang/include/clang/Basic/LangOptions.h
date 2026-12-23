@@ -25,6 +25,7 @@
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/DXContainer.h"
+#include "llvm/Frontend/OpenMP/OMPVersion.h"
 #include "llvm/Support/AllocToken.h"
 #include "llvm/TargetParser/Triple.h"
 #include <optional>
@@ -327,6 +328,13 @@ public:
     BKey
   };
 
+  enum class SignReturnAddressHardeningKind {
+    /// Regular return address signing.
+    None,
+    /// Hardened return address signing with load from the return address.
+    LoadReturnAddress
+  };
+
   enum class ThreadModelKind {
     /// POSIX Threads.
     POSIX,
@@ -535,6 +543,10 @@ public:
   /// Paths to special case list files specifying which entities
   /// (files, functions) should or should not be instrumented.
   std::vector<std::string> ProfileListFiles;
+
+  /// Names of BPF enums whose enumerators are not relocated, from
+  /// -fbpf-no-enum-reloc=.
+  std::vector<std::string> BPFNoEnumRelocs;
 
   clang::ObjCRuntime ObjCRuntime;
 
@@ -750,6 +762,38 @@ public:
     return ConvergentFunctions;
   }
 
+  /// Return true if using -fbounds-safety in full or attribute-only mode.
+  /// Attribute-only mode exists only downstream, where this predicate gates
+  /// behavior that diverges from upstream. It is kept here to minimize that
+  /// divergence. Use \c BoundsSafety directly for behavior that is
+  /// intentionally specific to -fbounds-safety rather than a temporary
+  /// divergence between upstream and downstream.
+  // TODO: Remove this once upstream and downstream no longer diverge and
+  // attribute-only mode is deprecated downstream.
+  bool hasBoundsSafetyAttributes() const { return BoundsSafetyAttributes; }
+
+   /* TO_UPSTREAM(BoundsSafety) ON */
+  // Returns true iff -fbounds-safety is enabled. This is a convenience function
+  // that can be called from Xcode disclosed clang without hitting a compilation
+  // error (unlike directly accessing the `BoundsSafety` field).
+  bool hasBoundsSafety() const {
+    return BoundsSafety;
+  }
+
+  // Returns true iff we are compiling in bounds-safety's attribute-only mode.
+  bool isBoundsSafetyAttributeOnlyMode() const {
+    return hasBoundsSafetyAttributes() && !hasBoundsSafety();
+  }
+
+  // Take a BoundsSafetyNewChecksMask (or check mask) and return true if
+  // the check (or mask) is set. New -fbounds-safety run-time checks should use
+  // this helper to decide whether to enable/disable the checks.
+  bool hasNewBoundsSafetyCheck(BoundsSafetyNewChecksMaskIntTy ChkMask) const {
+    return (BoundsSafetyBringUpMissingChecks & ChkMask) != 0;
+  }
+
+  /* TO_UPSTREAM(BoundsSafety) OFF */
+
   /// Return true if atomicrmw operations targeting allocations in private
   /// memory are undefined.
   bool threadPrivateMemoryAtomicsAreUndefined() const {
@@ -802,6 +846,12 @@ public:
   /// Check if leaf functions are also signed.
   bool isSignReturnAddressScopeAll() const {
     return getSignReturnAddressScope() == SignReturnAddressScopeKind::All;
+  }
+
+  /// Check if return address authentication hardening is enabled
+  bool hasSignReturnAddressHardening() const {
+    return getSignReturnAddressHardening() !=
+           SignReturnAddressHardeningKind::None;
   }
 
   bool isSYCL() const { return SYCLIsDevice || SYCLIsHost; }
@@ -863,6 +913,11 @@ public:
     return OpenMPIsTargetDevice || CUDAIsDevice || SYCLIsDevice;
   }
 
+  /// Return the OpenMP version.
+  llvm::omp::Version getOpenMPVersion() const {
+    return llvm::omp::Version(OpenMP);
+  }
+
   /// Returns the most applicable C standard-compliant language version code.
   /// If none could be determined, returns \ref std::nullopt.
   std::optional<uint32_t> getCLangStd() const;
@@ -871,36 +926,6 @@ public:
   /// version code.
   /// If none could be determined, returns \ref std::nullopt.
   std::optional<uint32_t> getCPlusPlusLangStd() const;
-
-  /* TO_UPSTREAM(BoundsSafety) ON */
-  // Returns true iff -fbounds-safety is enabled. This is a convenience function
-  // that can be called from Xcode disclosed clang without hitting a compilation
-  // error (unlike directly accessing the `BoundsSafety` field).
-  bool hasBoundsSafety() const {
-    return BoundsSafety;
-  }
-
-  // Returns true iff -fbounds-safety-attributes is enabled. This is a
-  // convenience function that can be called from Xcode disclosed clang without
-  // hitting a compilation error (unlike directly accessing the
-  // `BoundsSafetyAttributes` field).
-  bool hasBoundsSafetyAttributes() const {
-    return BoundsSafetyAttributes;
-  }
-
-  // Returns true iff we are compiling in bounds-safety's attribute-only mode.
-  bool isBoundsSafetyAttributeOnlyMode() const {
-    return hasBoundsSafetyAttributes() && !hasBoundsSafety();
-  }
-
-  // Take a BoundsSafetyNewChecksMask (or check mask) and return true if
-  // the check (or mask) is set. New -fbounds-safety run-time checks should use
-  // this helper to decide whether to enable/disable the checks.
-  bool hasNewBoundsSafetyCheck(BoundsSafetyNewChecksMaskIntTy ChkMask) const {
-    return (BoundsSafetyBringUpMissingChecks & ChkMask) != 0;
-  }
-
-  /* TO_UPSTREAM(BoundsSafety) OFF */
 };
 
 /// Floating point control options

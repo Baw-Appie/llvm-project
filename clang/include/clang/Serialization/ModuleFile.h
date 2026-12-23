@@ -214,6 +214,13 @@ public:
 
   std::string ModuleMapPath;
 
+  /// Directories this module file depends on the listing of.
+  std::vector<std::string> DirectoryDependencies;
+
+  /// The keys this module was built with, see
+  /// \c HeaderSearchOptions::ImplicitModulesValidationKeys.
+  std::vector<std::string> ImplicitModulesValidationKeys;
+
   /// Whether this precompiled header is a relocatable PCH file.
   bool RelocatablePCH = false;
 
@@ -426,6 +433,12 @@ public:
 
   const PPEntityOffset *PreprocessedEntityOffsets = nullptr;
   unsigned NumPreprocessedEntities = 0;
+
+  /// Base ID for preprocessed skipped ranges local to this module.
+  unsigned BasePreprocessedSkippedRangeID = 0;
+
+  const PPSkippedRange *PreprocessedSkippedRangeOffsets = nullptr;
+  unsigned NumPreprocessedSkippedRanges = 0;
 
   // === Header search information ===
 

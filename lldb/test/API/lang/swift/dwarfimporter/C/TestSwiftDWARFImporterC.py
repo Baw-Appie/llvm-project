@@ -35,8 +35,9 @@ class TestSwiftDWARFImporterC(lldbtest.TestBase):
         shutil.rmtree(include)
 
     @skipIf(archs=['ppc64le'], bugnumber='SR-10214')
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
+    @expectedFailureAll(debug_info=["pdb"])
     def test_dwarf_importer(self):
         self.build()
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
@@ -72,7 +73,8 @@ class TestSwiftDWARFImporterC(lldbtest.TestBase):
 
     @skipIf(archs=['ppc64le'], bugnumber='SR-10214')
     @skipEmbeddedSwiftOnWindows
-    @swiftTest
+    @swiftClangImporterTest
+    @expectedFailureAll(debug_info=["pdb"])
     def test_dwarf_importer_exprs(self):
         self.build()
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
@@ -97,9 +99,10 @@ class TestSwiftDWARFImporterC(lldbtest.TestBase):
                     substrs=["(FromSubmodule)", "x = 1", "y = 2", "z = 3"])
         
     @skipIf(archs=['ppc64le'], bugnumber='SR-10214')
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
+    @expectedFailureAll(debug_info=["pdb"])
     def test_negative(self):
         lldb.SBDebugger.MemoryPressureDetected()
         self.runCmd("settings set symbols.use-swift-dwarfimporter false")

@@ -21,6 +21,7 @@
 #include "Plugins/Language/Swift/LogChannelSwift.h"
 #include "Plugins/TypeSystem/Clang/TypeSystemClang.h"
 #include "Plugins/TypeSystem/Swift/SwiftDemangle.h"
+#include "lldb/Core/Debugger.h"
 #include "lldb/DataFormatters/ValueObjectPrinter.h"
 #include "lldb/Host/SafeMachO.h"
 #include "lldb/Symbol/Variable.h"
@@ -46,6 +47,7 @@
 #include "swift/Demangling/ManglingFlavor.h"
 #include "swift/RemoteInspection/DescriptorFinder.h"
 #include "swift/RemoteInspection/ReflectionContext.h"
+#include "swift/RemoteInspection/TypeLowering.h"
 #include "swift/RemoteInspection/TypeRefBuilder.h"
 #include "swift/Strings.h"
 
@@ -76,6 +78,7 @@ MaskMaybeBridgedPointer(Process &process, lldb::addr_t addr,
                         lldb::addr_t *masked_bits = nullptr) {
   const ArchSpec &arch_spec(process.GetTarget().GetArchitecture());
   const llvm::Triple &triple = arch_spec.GetTriple();
+  bool is_android = triple.isAndroid();
   bool is_arm = false;
   bool is_intel = false;
   bool is_s390x = false;
@@ -104,7 +107,9 @@ MaskMaybeBridgedPointer(Process &process, lldb::addr_t addr,
 
   lldb::addr_t mask = 0;
 
-  if (is_arm && is_64)
+  if (is_arm && is_64 && is_android)
+    mask = SWIFT_ABI_ANDROID_ARM64_SWIFT_SPARE_BITS_MASK;
+  else if (is_arm && is_64)
     mask = SWIFT_ABI_ARM64_SWIFT_SPARE_BITS_MASK;
   else if (is_arm && is_32)
     mask = SWIFT_ABI_ARM_SWIFT_SPARE_BITS_MASK;
@@ -125,6 +130,33 @@ SwiftLanguageRuntime::MaskMaybeBridgedPointer(lldb::addr_t addr,
                                               lldb::addr_t *masked_bits) {
   return m_process ? ::MaskMaybeBridgedPointer(*m_process, addr, masked_bits)
                    : addr;
+}
+
+/// Whether \p word has the bit that marks a Builtin.BridgeObject as a tagged
+/// value. This mirrors heap_object_abi::BridgeObjectTagBitsMask.
+static bool HasBridgeObjectTagBit(const ArchSpec &arch_spec,
+                                  lldb::addr_t word) {
+  lldb::addr_t mask = 0;
+  switch (arch_spec.GetAddressByteSize()) {
+  case 4:
+    mask = SWIFT_ABI_DEFAULT_BRIDGEOBJECT_TAG_32;
+    break;
+  case 8:
+    mask = SWIFT_ABI_DEFAULT_BRIDGEOBJECT_TAG_64;
+    if (arch_spec.GetTriple().isAndroid() && arch_spec.GetTriple().isAArch64())
+      mask >>= 8;
+    break;
+  }
+  return word & mask;
+}
+
+bool SwiftLanguageRuntime::IsTaggedBridgeObject(ValueObject &in_value,
+                                                CompilerType type) {
+  if (!m_process || !TypeSystemSwiftTypeRef::IsBridgeObject(type))
+    return false;
+  lldb::addr_t word = in_value.GetPointerValue().address;
+  return word != LLDB_INVALID_ADDRESS &&
+         HasBridgeObjectTagBit(m_process->GetTarget().GetArchitecture(), word);
 }
 
 lldb::addr_t SwiftLanguageRuntime::MaybeMaskNonTrivialReferencePointer(
@@ -211,17 +243,16 @@ lldb::addr_t SwiftLanguageRuntime::MaybeMaskNonTrivialReferencePointer(
 
     // The masked value of address is a pointer to the runtime structure.
     // The first field of the structure is the actual pointer.
-    Status error;
-
     lldb::addr_t masked_addr = addr & ~mask;
-    lldb::addr_t isa_addr =
-        GetProcess().ReadPointerFromMemory(masked_addr, error);
-    if (error.Fail()) {
-      LLDB_LOG(GetLog(LLDBLog::Expressions | LLDBLog::Types),
-               "Couldn't deref masked pointer");
+    llvm::Expected<lldb::addr_t> isa_addr =
+        GetProcess().ReadPointerFromMemory(masked_addr);
+    if (!isa_addr) {
+      LLDB_LOG_ERROR(GetLog(LLDBLog::Expressions | LLDBLog::Types),
+                     isa_addr.takeError(),
+                     "Couldn't deref masked pointer: {0}");
       return addr;
     }
-    return isa_addr;
+    return *isa_addr;
   }
 
   if (is_arm && is_64)
@@ -304,9 +335,10 @@ public:
 
     // Materialize a Clang type from the debug info.
     assert(swift::Demangle::getManglingPrefixLength(mangledName) == 0);
-    std::string wrapped;
-    // The mangled name passed in is bare. Add global prefix ($s) and type (D).
-    llvm::raw_string_ostream(wrapped) << "$s" << mangledName << 'D';
+    // The mangled name passed in is bare. Add the global prefix of the
+    // mangling flavor ($s or $e) and type (D).
+    std::string wrapped = SwiftLanguageRuntime::MakeMangledName(
+        (mangledName + "D").str(), m_flavor);
     swift::Demangle::Demangler dem;
     auto *node = dem.demangleSymbol(wrapped);
     bool is_objc_name = false;
@@ -385,6 +417,10 @@ public:
       return nullptr;
     }
 
+    // A value of foreign reference type is a pointer to the Clang object.
+    if (ts->IsForeignReferenceType(swift_type.GetOpaqueQualType()))
+      clang_type = clang_type.GetPointerType();
+
     return GetOrCreateTypeInfo(clang_type);
   }
 
@@ -403,19 +439,39 @@ public:
         llvm::expectedToOptional(clang_type.GetByteSize(exe_scope));
     auto bit_align = clang_type.GetTypeBitAlign(exe_scope);
     std::vector<swift::reflection::FieldInfo> fields;
-    if (clang_type.IsAggregateType()) {
+    auto get_typeref =
+        [&](CompilerType swift_type) -> const swift::reflection::TypeRef * {
+      auto typeref_or_err = m_runtime.GetTypeRef(swift_type, &typesystem);
+      if (!typeref_or_err) {
+        LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), typeref_or_err.takeError(),
+                        "{0}");
+        return nullptr;
+      }
+      return &*typeref_or_err;
+    };
+    // Like IRGen (see ClangRecordLowering::collectUnionFields), describe a
+    // union as opaque storage without spare bits.
+    bool is_union =
+        clang_type.GetCanonicalType().GetTypeClass() == eTypeClassUnion;
+    if (clang_type.IsAggregateType() && !is_union) {
       // Recursively collect TypeInfo records for all fields.
       for (uint32_t i = 0, e = clang_type.GetNumFields(&exe_ctx); i != e; ++i) {
         std::string name;
-        uint64_t bit_offset_ptr = 0;
-        uint32_t bitfield_bit_size_ptr = 0;
-        bool is_bitfield_ptr = false;
+        uint64_t bit_offset = 0;
+        uint32_t bitfield_bit_size = 0;
+        bool is_bitfield = false;
         CompilerType field_type = clang_type.GetFieldAtIndex(
-            i, name, &bit_offset_ptr, &bitfield_bit_size_ptr, &is_bitfield_ptr);
-        if (is_bitfield_ptr) {
-          LLDB_LOG(
-              GetLog(LLDBLog::Types),
-              "[LLDBTypeInfoProvider] bitfield support is not yet implemented");
+            i, name, &bit_offset, &bitfield_bit_size, &is_bitfield);
+        if (is_bitfield) {
+          // RecordTypeInfo::getSpareBits skips fields without a TypeRef; the
+          // bitfield's type serves as one and is otherwise unused.
+          auto *typeref = get_typeref(
+              typesystem.ConvertClangTypeToSwiftType(field_type, m_flavor));
+          if (!typeref) {
+            fields.clear();
+            break;
+          }
+          i = AddBitfieldStorage(clang_type, i, e, *typeref, fields);
           continue;
         }
         CompilerType swift_type;
@@ -426,28 +482,76 @@ public:
           std::string unique_swift_name(field_type.GetTypeName());
           llvm::raw_string_ostream(unique_swift_name)
               << '#' << m_num_anonymous_clang_types++;
-          swift_type = typesystem.CreateClangStructType(unique_swift_name);
-          auto *key = swift_type.GetMangledTypeName().AsCString(nullptr);
+          swift_type =
+              typesystem.CreateClangStructType(unique_swift_name, m_flavor);
+          auto *key =
+              ConstString(swift_type.GetMangledTypeName()).AsCString(nullptr);
           m_runtime.RegisterAnonymousClangType(key, field_type);
         } else {
           swift_type =
               typesystem.ConvertClangTypeToSwiftType(field_type, m_flavor);
         }
-        const swift::reflection::TypeRef *typeref = nullptr;
-        auto typeref_or_err = m_runtime.GetTypeRef(swift_type, &typesystem);
-        if (!typeref_or_err)
-          LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), typeref_or_err.takeError(),
-                          "{0}");
-        else
-          typeref = &*typeref_or_err;
+        const swift::reflection::TypeRef *typeref = get_typeref(swift_type);
 
-        swift::reflection::FieldInfo field_info = {
-            name, (unsigned)bit_offset_ptr / 8, 0, typeref,
-            *GetOrCreateTypeInfo(field_type)};
-        fields.push_back(field_info);
+        const swift::reflection::TypeInfo *field_ti =
+            GetOrCreateTypeInfo(field_type);
+        if (!field_ti) {
+          LLDB_LOG(GetLog(LLDBLog::Types),
+                   "[LLDBTypeInfoProvider] no TypeInfo for field {0} of {1}",
+                   name, clang_type.GetTypeName());
+          // Without a TypeInfo for every field, the record can't say which
+          // of its bits are spare or where its extra inhabitants are, so
+          // describe it opaquely like a Clang type without fields.
+          fields.clear();
+          break;
         }
+        fields.push_back(
+            {name, (unsigned)bit_offset / 8, 0, typeref, *field_ti});
+      }
     }
     return m_runtime.emplaceClangTypeInfo(clang_type, size, bit_align, fields);
+  }
+
+  /// Append the storage of the run of bitfields that starts with field
+  /// \p first of \p record to \p fields, and return the index of the last
+  /// field in the run. Like IRGen (see
+  /// ClangRecordLowering::collectStructFields), describe it as opaque bytes
+  /// without spare bits, so multi-payload enums don't look for their tag in
+  /// them.
+  uint32_t
+  AddBitfieldStorage(CompilerType record, uint32_t first, uint32_t num_fields,
+                     const swift::reflection::TypeRef &typeref,
+                     std::vector<swift::reflection::FieldInfo> &fields) {
+    uint64_t bit_begin = 0;
+    uint64_t bit_end = 0;
+    auto add_storage = [&]() {
+      uint64_t byte_begin = bit_begin / 8;
+      uint64_t byte_end = llvm::divideCeil(bit_end, 8);
+      if (byte_end > byte_begin)
+        fields.push_back(
+            {"", (unsigned)byte_begin, 0, &typeref,
+             *m_runtime.getOpaqueStorageTypeInfo(byte_end - byte_begin)});
+    };
+    uint32_t i = first;
+    for (; i != num_fields; ++i) {
+      std::string name;
+      uint64_t bit_offset = 0;
+      uint32_t bit_size = 0;
+      bool is_bitfield = false;
+      record.GetFieldAtIndex(i, name, &bit_offset, &bit_size, &is_bitfield);
+      if (!is_bitfield)
+        break;
+      if (i == first) {
+        bit_begin = bit_offset;
+      } else if (bit_offset % 32 == 0) {
+        // Like IRGen, start a new storage unit at each 32-bit boundary.
+        add_storage();
+        bit_begin = bit_offset;
+      }
+      bit_end = bit_offset + bit_size;
+    }
+    add_storage();
+    return i - 1;
   }
 };
 
@@ -471,12 +575,12 @@ SwiftLanguageRuntime::lookupClangTypeInfo(CompilerType clang_type) {
   {
     auto it = m_clang_builtin_type_info.find(opaque_type);
     if (it != m_clang_builtin_type_info.end())
-      return &it->second;
+      return it->second.get();
   }
   {
     auto it = m_clang_record_type_info.find(opaque_type);
     if (it != m_clang_record_type_info.end())
-      return &it->second;
+      return it->second.get();
   }
   return {};
 }
@@ -501,20 +605,32 @@ const swift::reflection::TypeInfo *SwiftLanguageRuntime::emplaceClangTypeInfo(
   if (fields.empty()) {
     auto it_b = m_clang_builtin_type_info.insert(
         {clang_type.GetOpaqueQualType(),
-         swift::reflection::BuiltinTypeInfo(
+         std::make_unique<swift::reflection::BuiltinTypeInfo>(
              *byte_size, byte_align, byte_stride, extra_inhabitants,
              swift::reflection::BitwiseBorrowability::TakableAndBorrowable,
              /*AFD=*/false)});
-    return &it_b.first->second;
+    return it_b.first->second.get();
   }
   auto it_b = m_clang_record_type_info.insert(
       {clang_type.GetOpaqueQualType(),
-       swift::reflection::RecordTypeInfo(
+       std::make_unique<swift::reflection::RecordTypeInfo>(
            *byte_size, byte_align, byte_stride, extra_inhabitants,
            swift::reflection::BitwiseBorrowability::None,
-           /*AFD=*/true,
-           swift::reflection::RecordKind::Struct, fields)});
-  return &it_b.first->second;
+           /*AFD=*/true, swift::reflection::RecordKind::Struct, fields)});
+  return it_b.first->second.get();
+}
+
+const swift::reflection::TypeInfo *
+SwiftLanguageRuntime::getOpaqueStorageTypeInfo(uint64_t byte_size) {
+  const std::lock_guard<std::recursive_mutex> locker(m_clang_type_info_mutex);
+  auto &ti = m_opaque_storage_type_info[byte_size];
+  if (!ti)
+    ti = std::make_unique<swift::reflection::BuiltinTypeInfo>(
+        byte_size, /*Alignment=*/1, /*Stride=*/byte_size,
+        /*NumExtraInhabitants=*/0,
+        swift::reflection::BitwiseBorrowability::TakableAndBorrowable,
+        /*AFD=*/false);
+  return ti.get();
 }
 
 std::optional<uint64_t>
@@ -745,7 +861,43 @@ CompilerType GetTypedefedTypeRecursive(CompilerType type) {
   return type;
 }
 
+/// Return \p valobj, whose Swift type \p swift_type was imported from
+/// \p clang_type, as a value of \p clang_type.
+ValueObjectSP GetAsClangValueObject(ValueObject &valobj,
+                                    CompilerType swift_type,
+                                    CompilerType clang_type,
+                                    const ExecutionContext &exe_ctx) {
+  // A value of foreign reference type is a pointer to the Clang object. Any
+  // other imported value is laid out like the Clang object.
+  if (TypeSystemSwift::IsForeignReferenceType(swift_type))
+    return valobj.CreateChildValueObjectFromAddress(
+        valobj.GetName().str(), valobj.GetPointerValue().address, exe_ctx,
+        clang_type);
+  return valobj.Cast(clang_type);
+}
+
 } // namespace
+
+CompilerType
+SwiftLanguageRuntime::GetOriginalClangType(CompilerType type,
+                                           TypeSystemSwiftTypeRef &ts) {
+  // Anonymous Clang types are registered under made-up names that look
+  // imported, so IsImportedType() would search the debug info for them in
+  // vain.
+  CompilerType clang_type = LookupAnonymousClangType(
+      ConstString(type.GetMangledTypeName()).AsCString(nullptr));
+  if (clang_type)
+    return GetTypedefedTypeRecursive(clang_type);
+  if (!ts.IsImportedType(type.GetOpaqueQualType(), &clang_type))
+    return {};
+  if (!clang_type) {
+    LLDB_LOG_VERBOSE(GetLog(LLDBLog::Types),
+                     "no Clang type found for imported type {0}",
+                     type.GetMangledTypeName());
+    return {};
+  }
+  return GetTypedefedTypeRecursive(clang_type);
+}
 
 /// This class exists to unify iteration over runtime type
 /// information. The visitor callback has closure parameters that can
@@ -771,8 +923,7 @@ class SwiftRuntimeTypeVisitor {
 
   void SetFlavor() {
     auto mangled_name = m_type.GetMangledTypeName();
-    m_flavor =
-        SwiftLanguageRuntime::GetManglingFlavor(mangled_name.GetStringRef());
+    m_flavor = SwiftLanguageRuntime::GetManglingFlavor(mangled_name);
   }
 
 public:
@@ -951,22 +1102,38 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
       };
       return visit_callback(clang_type, depth, get_name, get_info);
     }
+    // The offset of a virtual base depends on the dynamic type of the object,
+    // so TypeSystemClang reads it from the vtable, which it can only do given
+    // a value of the C++ class type.
+    ValueObjectSP clang_valobj;
+    if (m_valobj && clang_type.GetNumVirtualBaseClasses())
+      clang_valobj =
+          GetAsClangValueObject(*m_valobj, m_type, clang_type, m_exe_ctx);
     for (unsigned i = 0; i < n; ++i)
       if (!visit_only || *visit_only == i) {
         bool transparent_pointers = false;
         bool ignore_array_bounds = false;
-        std::string child_name;
-        ChildInfo child;
-        auto child_type_or_err = clang_type.GetChildCompilerTypeAtIndex(
+        auto clang_child_or_err = clang_type.GetChildAtIndex(
             &m_exe_ctx, i, transparent_pointers, m_omit_empty_base_classes,
-            ignore_array_bounds, child_name, child.byte_size, child.byte_offset,
-            child.bitfield_bit_size, child.bitfield_bit_offset,
-            child.is_base_class, child.is_deref_of_parent, nullptr,
-            child.language_flags);
-        if (!child_type_or_err)
-          return child_type_or_err.takeError();
-        CompilerType type = swiftify(*child_type_or_err);
-        auto get_name = [&]() -> std::string { return child_name; };
+            ignore_array_bounds, clang_valobj.get());
+        if (!clang_child_or_err)
+          return clang_child_or_err.takeError();
+        const ChildTypeInfo &clang_child = *clang_child_or_err;
+        ChildInfo child;
+        child.byte_size = clang_child.byte_size;
+        child.byte_offset = clang_child.byte_offset;
+        child.bitfield_bit_size = clang_child.bitfield_bit_size;
+        child.bitfield_bit_offset = clang_child.bitfield_bit_offset;
+        child.is_base_class = clang_child.is_base_class;
+        child.is_deref_of_parent = clang_child.is_deref_of_parent;
+        child.language_flags = clang_child.language_flags;
+        // A base class of a foreign reference type is a subobject of the
+        // same Clang object, not a reference of its own.
+        bool is_subobject = child.is_base_class &&
+                            TypeSystemSwift::IsForeignReferenceType(m_type);
+        CompilerType type =
+            is_subobject ? clang_child.type : swiftify(clang_child.type);
+        auto get_name = [&]() -> std::string { return clang_child.name; };
         auto get_info = [&]() -> llvm::Expected<ChildInfo> { return child; };
         if (auto err = visit_callback(type, depth, get_name, get_info))
           return err;
@@ -975,12 +1142,8 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
   };
 
   {
-    CompilerType clang_type = m_runtime.LookupAnonymousClangType(
-        m_type.GetMangledTypeName().AsCString(nullptr));
-    if (!clang_type)
-      ts.IsImportedType(m_type.GetOpaqueQualType(), &clang_type);
+    CompilerType clang_type = m_runtime.GetOriginalClangType(m_type, ts);
     if (clang_type) {
-      clang_type = GetTypedefedTypeRecursive(clang_type);
       auto result = visit_clang_type(clang_type);
       if (result)
         return result;
@@ -989,6 +1152,10 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
       LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), result.takeError(),
                       "could not resolve as clang type: {0}");
     }
+    // Without a Clang definition, a foreign reference is an opaque pointer.
+    // There is no Swift reflection metadata to fall back to.
+    if (TypeSystemSwift::IsForeignReferenceType(m_type))
+      return success;
   }
 
   // The actual conversion from the FieldInfo record.
@@ -1253,7 +1420,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
     bool found_start = false;
     using namespace swift::Demangle;
     Demangler dem;
-    auto mangled = m_type.GetMangledTypeName().GetStringRef();
+    std::string mangled = m_type.GetMangledTypeName();
     NodePointer type_node = dem.demangleSymbol(mangled);
     llvm::StringRef type_name = TypeSystemSwiftTypeRef::GetBaseName(
         ts.CanonicalizeSugar(dem, type_node));
@@ -1322,7 +1489,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
 
       LLDBTypeInfoProvider tip(m_runtime, ts, m_flavor);
       auto cti_or_err = reflection_ctx->GetClassInstanceTypeInfo(
-          *tr, &tip,
+          *tr, &tip, m_flavor,
           ts.GetDescriptorFinder(m_exe_ctx.GetBestExecutionContextScope()));
       if (!cti_or_err)
         return AugmentReflectionError(cti_or_err.takeError());
@@ -1336,15 +1503,16 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
           // The superclass, if any, is an extra child.
           if (!m_hide_superclass &&
               reflection_ctx->LookupSuperclass(
-                  *tr, ts.GetDescriptorFinder(
-                           m_exe_ctx.GetBestExecutionContextScope())))
+                  *tr, m_flavor,
+                  ts.GetDescriptorFinder(
+                      m_exe_ctx.GetBestExecutionContextScope())))
             return rti->getNumFields() + 1;
           return rti->getNumFields();
         }
         if (m_visit_superclass) {
           unsigned depth = 0;
           reflection_ctx->ForEachSuperClassType(
-              &tip,
+              &tip, m_flavor,
               ts.GetDescriptorFinder(m_exe_ctx.GetBestExecutionContextScope()),
               tr, [&](SuperClassType sc) {
                 auto *tr = sc.get_typeref();
@@ -1355,8 +1523,9 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
                   return true;
 
                 if (auto *super_tr = reflection_ctx->LookupSuperclass(
-                        *tr, ts.GetDescriptorFinder(
-                                 m_exe_ctx.GetBestExecutionContextScope())))
+                        *tr, m_flavor,
+                        ts.GetDescriptorFinder(
+                            m_exe_ctx.GetBestExecutionContextScope())))
                   if (auto error = visit_callback(
                           GetTypeFromTypeRef(ts, super_tr, m_flavor), depth,
                           []() -> std::string { return "<base class>"; },
@@ -1386,8 +1555,9 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
           return success;
         }
         if (auto *super_tr = reflection_ctx->LookupSuperclass(
-                *tr, ts.GetDescriptorFinder(
-                         m_exe_ctx.GetBestExecutionContextScope()))) {
+                *tr, m_flavor,
+                ts.GetDescriptorFinder(
+                    m_exe_ctx.GetBestExecutionContextScope()))) {
           auto get_name = []() -> std::string { return "<base class>"; };
           auto get_info = []() -> llvm::Expected<ChildInfo> {
             return ChildInfo();
@@ -1411,7 +1581,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
         return success;
       }
       return llvm::createStringError("class instance is not a record: " +
-                                     m_type.GetMangledTypeName().GetString());
+                                     m_type.GetMangledTypeName());
     }
 
     CompilerType instance_type = m_valobj->GetCompilerType();
@@ -1459,7 +1629,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
       // If the pointer based super class traversal failed (this may happen
       // when metadata is not present in the binary, for example: embedded
       // Swift), try the typeref based one next.
-      reflection_ctx->ForEachSuperClassType(&tip, desc_finder, tr,
+      reflection_ctx->ForEachSuperClassType(&tip, m_flavor, desc_finder, tr,
                                             superclass_finder);
 
     if (supers.empty() && tr) {
@@ -1467,8 +1637,8 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
                "Couldn't find the type metadata for {0} in instance",
                m_type.GetTypeName());
 
-      auto cti_or_err =
-          reflection_ctx->GetClassInstanceTypeInfo(*tr, &tip, desc_finder);
+      auto cti_or_err = reflection_ctx->GetClassInstanceTypeInfo(
+          *tr, &tip, m_flavor, desc_finder);
       if (!cti_or_err)
         return AugmentReflectionError(cti_or_err.takeError());
       const swift::reflection::TypeInfo *cti = &*cti_or_err;
@@ -1517,7 +1687,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
 
           CompilerType super_type = GetTypeFromTypeRef(ts, type_ref, m_flavor);
           auto get_name = [&]() -> std::string {
-            auto child_name = super_type.GetTypeName().GetStringRef().str();
+            auto child_name = super_type.GetTypeName();
             // FIXME: This should be fixed in GetDisplayTypeName instead!
             if (child_name == "__C.NSObject")
               child_name = "ObjectiveC.NSObject";
@@ -1569,32 +1739,32 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
   // Fixed array.
   if (auto *ati = llvm::dyn_cast<swift::reflection::ArrayTypeInfo>(ti)) {
     LLDB_LOG(GetLog(LLDBLog::Types), "{0}: ArrayTypeInfo()",
-             m_type.GetMangledTypeName().GetCString());
+             m_type.GetMangledTypeName());
     auto *el_ti = ati->getElementTypeInfo();
     if (!el_ti)
       return llvm::createStringError("array without element type info: " +
-                                     m_type.GetMangledTypeName().GetString());
+                                     m_type.GetMangledTypeName());
     // We could also get the value out of the mangled type name, but
     // this is cheaper.
     unsigned stride = el_ti->getStride();
     if (!stride)
       return llvm::createStringError("Array without element stride: " +
-                                     m_type.GetMangledTypeName().GetString());
+                                     m_type.GetMangledTypeName());
     unsigned count = ati->getSize() / stride;
     if (count_only)
       return count;
 
+    std::string mangled = m_type.GetMangledTypeName();
     swift::Demangle::Demangler dem;
-    swift::Demangle::NodePointer global =
-        dem.demangleSymbol(m_type.GetMangledTypeName().GetStringRef());
+    swift::Demangle::NodePointer global = dem.demangleSymbol(mangled);
     using Kind = Node::Kind;
     auto *dem_array_type = swift_demangle::ChildAtPath(
         global, {Kind::TypeMangling, Kind::Type, Kind::BuiltinFixedArray});
     if (!dem_array_type || dem_array_type->getNumChildren() != 2)
       return llvm::createStringError("Expected fixed array, but found: " +
-                                     m_type.GetMangledTypeName().GetString());
-    auto flavor = SwiftLanguageRuntime::GetManglingFlavor(
-        m_type.GetMangledTypeName().GetStringRef());
+                                     m_type.GetMangledTypeName());
+    auto flavor =
+        SwiftLanguageRuntime::GetManglingFlavor(m_type.GetMangledTypeName());
     CompilerType type =
         ts.RemangleAsType(dem, dem_array_type->getChild(1), flavor);
 
@@ -1628,6 +1798,62 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
           return err;
     return success;
   }
+
+  if (auto *bti = llvm::dyn_cast_or_null<swift::reflection::BorrowTypeInfo>(ti)) {
+    if (count_only)
+      return 1;
+    
+    CompilerType rep_type;
+    const char *child_name;
+
+    auto flavor =
+        SwiftLanguageRuntime::GetManglingFlavor(m_type.GetMangledTypeName());
+
+    if (bti->usesValueRepresentation()) {
+      std::string mangled = m_type.GetMangledTypeName();
+      swift::Demangle::Demangler dem;
+      swift::Demangle::NodePointer global = dem.demangleSymbol(mangled);
+      using Kind = Node::Kind;
+      auto *dem_target_type = swift_demangle::ChildAtPath(
+          global, {Kind::TypeMangling, Kind::Type, Kind::BuiltinBorrow});
+      if (!dem_target_type || dem_target_type->getNumChildren() != 1)
+        return llvm::createStringError("Expected borrow, but found: " +
+                                       m_type.GetMangledTypeName());
+      rep_type =
+          ts.RemangleAsType(dem, dem_target_type->getChild(0), flavor);
+      child_name = "targetValue";
+    } else {
+      auto ts =
+          m_type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwiftTypeRef>();
+      if (!ts)
+        return llvm::createStringError("no type system");
+      rep_type = ts->GetRawPointerType(flavor);
+      child_name = "targetPointer";
+    }
+
+    auto get_name = [&]() -> std::string { return child_name; };
+    auto get_info = [&]() -> llvm::Expected<ChildInfo> {
+      ChildInfo child;
+      child.byte_size = bti->getSize();
+      child.byte_offset = 0;
+
+      child.bitfield_bit_size = 0;
+      child.bitfield_bit_offset = 0;
+      child.is_base_class = false;
+      child.is_deref_of_parent = false;
+      child.language_flags = 0;
+      return child;
+    };
+
+    if (!visit_only || *visit_only == 0) {
+      if (auto err = visit_callback(rep_type, 0, get_name, get_info)) {
+        return err;
+      }
+    }
+
+    return success;
+  }
+
   if (llvm::dyn_cast_or_null<swift::reflection::BuiltinTypeInfo>(ti)) {
     Flags type_flags(m_type.GetTypeInfo());
     // This might be an enum declared with @objc or @c. They cannot carry
@@ -1638,10 +1864,9 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
       return success;
     }
 
-    // Clang enums have an artificial rawValue property. We could
-    // consider handling them here, but
-    // TypeSystemSwiftTypeRef::GetChildCompilerTypeAtIndex can also
-    // handle them and without a Process.
+    // Clang enums have an artificial rawValue property. It could be handled
+    // here, but TypeSystemSwiftTypeRef::GetChildAtIndex can also handle it
+    // without a Process.
     if (!TypeSystemSwiftTypeRef::IsBuiltinType(m_type) &&
         !type_flags.AnySet(eTypeIsMetatype) && !m_type.IsFunctionType()) {
       LLDB_LOG(GetLog(LLDBLog::Types),
@@ -1649,8 +1874,7 @@ SwiftRuntimeTypeVisitor::VisitImpl(std::optional<unsigned> visit_only,
                "without DWARF debug info",
                m_type.GetMangledTypeName());
       return llvm::createStringError("missing debug info for Clang type \"" +
-                                     m_type.GetDisplayTypeName().GetString() +
-                                     "\"");
+                                     m_type.GetDisplayTypeName() + "\"");
     }
     if (count_only)
       return 0;
@@ -1821,7 +2045,10 @@ SwiftLanguageRuntime::ProjectEnum(ValueObject &valobj) {
 
   // Prepare to project the enum to get the active case.
   MemoryReaderLocalBufferHolder holder;
-  auto [addr, address_type] = valobj.GetAddressOf(false);
+  // Storage for the Scalar case below.
+  uint64_t scalar_storage = 0;
+  auto [addr, address_type] =
+      valobj.GetAddressOf(/*scalar_is_load_address=*/false);
   if (addr == LLDB_INVALID_ADDRESS || addr == 0) {
     Value &value = valobj.GetValue();
     switch (value.GetValueType()) {
@@ -1838,8 +2065,9 @@ SwiftLanguageRuntime::ProjectEnum(ValueObject &valobj) {
       break;
     }
     case Value::ValueType::Scalar: {
-      addr = value.GetScalar().ULongLong(LLDB_INVALID_ADDRESS);
-      holder = PushLocalBuffer((uint64_t)&addr, sizeof(addr));
+      scalar_storage = value.GetScalar().ULongLong(LLDB_INVALID_ADDRESS);
+      addr = (uint64_t)&scalar_storage;
+      holder = PushLocalBuffer(addr, sizeof(scalar_storage));
       break;
     }
     }
@@ -1866,7 +2094,7 @@ SwiftLanguageRuntime::ProjectEnum(ValueObject &valobj) {
     return llvm::createStringError("enum with unexpected offset");
   }
   ValueObjectSP projected_sp = valobj.GetSyntheticChildAtOffset(
-      0, projected_type, /*can_create=*/true, ConstString(field_info.Name));
+      0, projected_type, /*can_create=*/true, field_info.Name);
   // Children inherit this flag, and it makes GetExpressionPath() emit a raw
   // address instead of a path.
   if (projected_sp)
@@ -1877,10 +2105,9 @@ SwiftLanguageRuntime::ProjectEnum(ValueObject &valobj) {
 std::pair<SwiftLanguageRuntime::LookupResult, std::optional<size_t>>
 SwiftLanguageRuntime::GetIndexOfChildMemberWithName(
     CompilerType type, llvm::StringRef name, ExecutionContext *exe_ctx,
-    bool omit_empty_base_classes, bool include_clang_types,
-    std::vector<uint32_t> &child_indexes) {
+    bool omit_empty_base_classes, std::vector<uint32_t> &child_indexes) {
   SwiftRuntimeTypeVisitor visitor(*this, type, exe_ctx, false,
-                                  include_clang_types, true);
+                                  omit_empty_base_classes, true);
   bool found = false;
   unsigned i = 0, last_depth = 0;
   llvm::Error error = visitor.VisitAllChildren(
@@ -1912,20 +2139,33 @@ SwiftLanguageRuntime::GetIndexOfChildMemberWithName(
     return {SwiftLanguageRuntime::eError, {}};
   }
 
-  if (!found)
+  if (!found) {
+    // The visitor only sees the direct children of a C++ record. Members
+    // inherited from its base classes need Clang's own name lookup.
+    auto ts_or_err =
+        GetReflectionTypeSystem(type, exe_ctx ? *exe_ctx : ExecutionContext());
+    if (!ts_or_err) {
+      LLDB_LOG_ERROR(GetLog(LLDBLog::Types), ts_or_err.takeError(),
+                     "no type system to look up {1} in Clang: {0}", name);
+      return {SwiftLanguageRuntime::eNotFound, {}};
+    }
+    CompilerType clang_type = GetOriginalClangType(type, *ts_or_err->get());
+    const uint32_t record_class =
+        eTypeClassClass | eTypeClassStruct | eTypeClassUnion;
+    if (clang_type && (clang_type.GetTypeClass() & record_class) &&
+        clang_type.GetIndexOfChildMemberWithName(
+            name, exe_ctx, omit_empty_base_classes, child_indexes))
+      return {SwiftLanguageRuntime::eFound, child_indexes.size()};
     return {SwiftLanguageRuntime::eNotFound, {}};
+  }
   return {SwiftLanguageRuntime::eFound, child_indexes.size()};
 }
 
-llvm::Expected<CompilerType> SwiftLanguageRuntime::GetChildCompilerTypeAtIndex(
+llvm::Expected<ChildTypeInfo> SwiftLanguageRuntime::GetChildAtIndex(
     CompilerType type, size_t idx, bool transparent_pointers,
     bool omit_empty_base_classes, bool ignore_array_bounds,
-    std::string &child_name, uint32_t &child_byte_size,
-    int32_t &child_byte_offset, uint32_t &child_bitfield_bit_size,
-    uint32_t &child_bitfield_bit_offset, bool &child_is_base_class,
-    bool &child_is_deref_of_parent, ValueObject *valobj,
-    uint64_t &language_flags) {
-  CompilerType child_type;
+    ValueObject *valobj) {
+  ChildTypeInfo child;
   bool found = false;
   SwiftRuntimeTypeVisitor visitor(*this, type, valobj, omit_empty_base_classes);
   llvm::Error error = visitor.VisitChildAtIndex(
@@ -1935,24 +2175,24 @@ llvm::Expected<CompilerType> SwiftLanguageRuntime::GetChildCompilerTypeAtIndex(
         auto info_or_err = get_child_info();
         if (!info_or_err)
           return info_or_err.takeError();
-        auto child = *info_or_err;
+        const SwiftRuntimeTypeVisitor::ChildInfo &info = *info_or_err;
         found = true;
-        child_type = type;
-        child_name = get_child_name();
-        child_byte_size = child.byte_size;
-        child_byte_offset = child.byte_offset;
-        child_bitfield_bit_size = child.bitfield_bit_size;
-        child_bitfield_bit_offset = child.bitfield_bit_offset;
-        child_is_base_class = child.is_base_class;
-        child_is_deref_of_parent = child.is_deref_of_parent;
-        language_flags = child.language_flags;
+        child.type = type;
+        child.name = get_child_name();
+        child.byte_size = info.byte_size;
+        child.byte_offset = info.byte_offset;
+        child.bitfield_bit_size = info.bitfield_bit_size;
+        child.bitfield_bit_offset = info.bitfield_bit_offset;
+        child.is_base_class = info.is_base_class;
+        child.is_deref_of_parent = info.is_deref_of_parent;
+        child.language_flags = info.language_flags;
         return llvm::Error::success();
       });
   if (error)
     return error;
   if (!found)
     return llvm::createStringError("index out of bounds");
-  return child_type;
+  return child;
 }
 
 CompilerType SwiftLanguageRuntime::GetBaseClass(CompilerType class_ty) {
@@ -1965,17 +2205,17 @@ CompilerType SwiftLanguageRuntime::GetBaseClass(CompilerType class_ty) {
   auto tr_ts = ts_sp->GetTypeSystemSwiftTypeRef();
   if (!tr_ts)
     return {};
+  auto flavor =
+      SwiftLanguageRuntime::GetManglingFlavor(class_ty.GetMangledTypeName());
   auto type_ref_or_err =
-      reflection_ctx->GetTypeRef(class_ty.GetMangledTypeName().GetStringRef());
+      reflection_ctx->GetTypeRef(class_ty.GetMangledTypeName());
   if (!type_ref_or_err) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Expressions | LLDBLog::Types),
                    type_ref_or_err.takeError(), "{0}");
     return {};
   }
   auto *super_tr = reflection_ctx->LookupSuperclass(
-      *type_ref_or_err, tr_ts->GetDescriptorFinder());
-  auto flavor =
-      SwiftLanguageRuntime::GetManglingFlavor(class_ty.GetMangledTypeName());
+      *type_ref_or_err, flavor, tr_ts->GetDescriptorFinder());
   return GetTypeFromTypeRef(*tr_ts, super_tr, flavor);
 }
 
@@ -2005,7 +2245,7 @@ bool SwiftLanguageRuntime::IsSelf(Variable &variable) {
   // A variable is self if its name if "self", and it's either a
   // function argument or a local variable and it's scope is a
   // constructor. These checks are sorted from cheap to expensive.
-  if (variable.GetUnqualifiedName().GetStringRef() != "self")
+  if (variable.GetUnqualifiedName() != "self")
     return false;
 
   if (variable.GetScope() == lldb::eValueTypeVariableArgument)
@@ -2042,7 +2282,8 @@ CreatePackType(swift::Demangle::Demangler &dem, TypeSystemSwiftTypeRef &ts,
   for (const auto &element : elements) {
     auto *type = dem.createNode(Node::Kind::Type);
     auto *element_type = swift_demangle::GetDemangledType(
-        dem, element.element_type.GetMangledTypeName().GetStringRef());
+        dem,
+        ConstString(element.element_type.GetMangledTypeName()).GetStringRef());
     if (!element_type)
       return {};
     type->addChild(element_type, dem);
@@ -2262,14 +2503,15 @@ SwiftLanguageRuntime::BindGenericPackType(StackFrame &frame,
           });
 
       // Build a TypeRef from the demangle tree.
-      auto type_ref_or_err = reflection_ctx->GetTypeRef(dem, pack_element);
+      auto type_ref_or_err =
+          reflection_ctx->GetTypeRef(dem, pack_element, flavor);
       if (!type_ref_or_err)
         return type_ref_or_err.takeError();
       auto &type_ref = *type_ref_or_err;
 
       // Apply the substitutions.
       auto bound_typeref_or_err = reflection_ctx->ApplySubstitutions(
-          type_ref, substitutions, ts->GetDescriptorFinder());
+          type_ref, substitutions, flavor, ts->GetDescriptorFinder());
       if (!bound_typeref_or_err)
         return bound_typeref_or_err.takeError();
       swift::Demangle::NodePointer node = bound_typeref_or_err->getDemangling(dem);
@@ -2286,8 +2528,8 @@ SwiftLanguageRuntime::BindGenericPackType(StackFrame &frame,
       // TODO: Remove unnecessary mangling roundtrip.
       // Wrap the type inside a SILPackType to mark it for GetChildAtIndex.
       CompilerType sil_pack_type = ts->CreateSILPackType(tuple, rewrite_indirect);
-      swift::Demangle::NodePointer global =
-          dem.demangleSymbol(sil_pack_type.GetMangledTypeName().GetStringRef());
+      swift::Demangle::NodePointer global = dem.demangleSymbol(
+          ConstString(sil_pack_type.GetMangledTypeName()).GetStringRef());
       using Kind = Node::Kind;
       auto *dem_sil_pack_type =
           swift_demangle::ChildAtPath(global, {Kind::TypeMangling, Kind::Type});
@@ -2298,7 +2540,7 @@ SwiftLanguageRuntime::BindGenericPackType(StackFrame &frame,
 
   swift::Demangle::Context dem_ctx;
   auto node = dem_ctx.demangleSymbolAsNode(
-      pack_type.GetMangledTypeName().GetStringRef());
+      ConstString(pack_type.GetMangledTypeName()).GetStringRef());
 
   bool indirect = false;
   auto flavor =
@@ -2321,7 +2563,7 @@ SwiftLanguageRuntime::BindGenericPackType(StackFrame &frame,
           return node;
         node = node->getChild(0);
         CompilerType pack_type = ts->RemangleAsType(dem, node, flavor);
-        ConstString mangled_pack_type = pack_type.GetMangledTypeName();
+        ConstString mangled_pack_type(pack_type.GetMangledTypeName());
         LLDB_LOG(GetLog(LLDBLog::Types), "decoded pack_expansion type: {0}",
                  mangled_pack_type);
         return expand_pack_type(mangled_pack_type,
@@ -2371,13 +2613,15 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Pack(
   auto [addr, address_type] = in_value.GetAddressOf(true);
   value_type = Value::GetValueTypeFromAddressType(address_type);
   if (indirect) {
-    Status status;
-    addr = GetProcess().ReadPointerFromMemory(addr, status);
-    if (status.Fail()) {
-      LLDB_LOG(log, "failed to dereference indirect pack: {0}",
-               expanded_type->GetMangledTypeName());
+    llvm::Expected<lldb::addr_t> deref_addr =
+        GetProcess().ReadPointerFromMemory(addr);
+    if (!deref_addr) {
+      LLDB_LOG_ERROR(log, deref_addr.takeError(),
+                     "failed to dereference indirect pack: {1}: {0}",
+                     expanded_type->GetMangledTypeName());
       return false;
     }
+    addr = *deref_addr;
   }
   address.SetRawAddress(addr);
   return true;
@@ -2410,6 +2654,8 @@ SwiftLanguageRuntime::GetTypeFromMetadataSymbolEmbedded(
 llvm::Expected<CompilerType>
 SwiftLanguageRuntime::GetTypeFromMetadataAddressEmbedded(
     lldb::addr_t metadata_addr, TypeSystemSwiftTypeRef &ts) {
+  // A heap object's metadata pointer is signed on arm64e.
+  metadata_addr = GetProcess().FixDataAddress(metadata_addr);
   // Embedded Swift emits no metadata records, but it does emit a symbol for
   // every type's metadata, so the type can be recovered from the symbol name.
   Address address;
@@ -2465,8 +2711,7 @@ SwiftLanguageRuntime::GetTypeRefFromMetadataAddress(
       GetTypeFromMetadataAddressEmbedded(metadata_addr, ts);
   if (!type_or_err)
     return type_or_err.takeError();
-  return reflection_ctx->GetTypeRef(
-      type_or_err->GetMangledTypeName().GetStringRef());
+  return reflection_ctx->GetTypeRef(type_or_err->GetMangledTypeName());
 }
 
 llvm::Expected<lldb::addr_t>
@@ -2564,7 +2809,7 @@ llvm::Expected<std::pair<CompilerType, uint64_t>> SwiftLanguageRuntime::
   if (!Flags(dynamic_type.GetTypeInfo()).AllSet(eTypeIsClass))
     return llvm::createStringError(
         "class-constrained existential resolved to non-class type " +
-        dynamic_type.GetMangledTypeName().GetStringRef());
+        dynamic_type.GetMangledTypeName());
 
   return std::make_pair(
       dynamic_type, maybe_addr_or_symbol->getResolvedAddress().getRawAddress());
@@ -2582,7 +2827,7 @@ SwiftLanguageRuntime::GetDynamicTypeAndAddress_ExistentialContainerEmbedded(
 
   auto existential_container =
       reflection_ctx->ReadMetadataAndValueOpaqueExistential(
-          existential_address);
+          existential_address, swift::Mangle::ManglingFlavor::Embedded);
   if (!existential_container)
     return llvm::createStringError(
         llvm::formatv("could not read the existential container at {0:x}",
@@ -2745,6 +2990,15 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Class(
     return false;
   address.SetRawAddress(instance_ptr);
 
+  // A class reference may carry data such as enum discriminators in
+  // its spare bits. Strip those bits before reading any metadata from
+  // the instance. However, Objective-C tagged pointers encode their
+  // class in those same bits and the metadata reader decodes them
+  // itself, so leave them intact.
+  AppleObjCRuntime *objc_runtime = GetObjCRuntime();
+  if (!objc_runtime || !objc_runtime->IsTaggedPointer(instance_ptr))
+    instance_ptr = MaskMaybeBridgedPointer(instance_ptr);
+
   // We are going to use process information to resolve the type, so
   // the result needs to be in the target's scratch context, not a
   // long-lived per-module typesystem.
@@ -2810,9 +3064,9 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Class(
       if (dynamic_type && is_anonymous_expr_context(node)) {
         swift::Demangle::Demangler static_dem;
         swift::Demangle::NodePointer static_node = static_dem.demangleSymbol(
-            class_type.GetMangledTypeName().GetStringRef());
-        CompilerType static_type =
-            ts->GetTypeFromMangledTypename(class_type.GetMangledTypeName());
+            ConstString(class_type.GetMangledTypeName()).GetStringRef());
+        CompilerType static_type = ts->GetTypeFromMangledTypename(
+            ConstString(class_type.GetMangledTypeName()));
         if (!is_anonymous_expr_context(static_node) &&
             ts->IsExpressionEvaluatorDefined(static_type.GetOpaqueQualType()))
           dynamic_type = class_type;
@@ -2845,7 +3099,7 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Class(
 #ifndef NDEBUG
   if (ModuleList::GetGlobalModuleListProperties()
           .GetSwiftValidateTypeSystem()) {
-    ConstString a = class_type_or_name.GetCompilerType().GetMangledTypeName();
+    ConstString a(class_type_or_name.GetCompilerType().GetMangledTypeName());
     ConstString b = SwiftLanguageRuntime::GetDynamicTypeName_ClassRemoteAST(
         in_value, instance_ptr);
     if (b && a != b)
@@ -2898,25 +3152,24 @@ bool SwiftLanguageRuntime::IsValidErrorValue(ValueObject &in_value) {
     metadata_offset += ptr_size + ptr_size + ptr_size; // CFIndex + 2*CFRef
 
     metadata_location += metadata_offset;
-    Status error;
     lldb::addr_t metadata_ptr_value =
-        GetProcess().ReadPointerFromMemory(metadata_location, error);
-    if (metadata_ptr_value == 0 || metadata_ptr_value == LLDB_INVALID_ADDRESS ||
-        error.Fail())
+        llvm::expectedToOptional(
+            GetProcess().ReadPointerFromMemory(metadata_location))
+            .value_or(LLDB_INVALID_ADDRESS);
+    if (metadata_ptr_value == 0 || metadata_ptr_value == LLDB_INVALID_ADDRESS)
       return false;
   } else {
     // this is a swift native error and it has no way to be bridged to ObjC
     // so it adopts a more compact layout
 
-    Status error;
-
     size_t ptr_size = GetProcess().GetAddressByteSize();
     size_t metadata_offset = 2 * ptr_size;
     metadata_location += metadata_offset;
     lldb::addr_t metadata_ptr_value =
-        GetProcess().ReadPointerFromMemory(metadata_location, error);
-    if (metadata_ptr_value == 0 || metadata_ptr_value == LLDB_INVALID_ADDRESS ||
-        error.Fail())
+        llvm::expectedToOptional(
+            GetProcess().ReadPointerFromMemory(metadata_location))
+            .value_or(LLDB_INVALID_ADDRESS);
+    if (metadata_ptr_value == 0 || metadata_ptr_value == LLDB_INVALID_ADDRESS)
       return false;
   }
 
@@ -3035,8 +3288,8 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Existential(
     if (reference_pair) {
       CompilerType ref_type = std::get<CompilerType>(*reference_pair);
       Address ref_address = std::get<Address>(*reference_pair);
-      ConstString a = class_type_or_name.GetCompilerType().GetMangledTypeName();
-      ConstString b = ref_type.GetMangledTypeName();
+      ConstString a(class_type_or_name.GetCompilerType().GetMangledTypeName());
+      ConstString b(ref_type.GetMangledTypeName());
       if (a != b)
         llvm::dbgs() << "RemoteAST and runtime diverge " << a << " != " << b
                      << "\n";
@@ -3055,10 +3308,6 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_ExistentialMetatype(
   if (ptr == LLDB_INVALID_ADDRESS || ptr == 0)
     return false;
 
-  ThreadSafeReflectionContext reflection_ctx = GetReflectionContext();
-  if (!reflection_ctx)
-    return false;
-
   auto tss = meta_type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwift>();
   if (!tss)
     return false;
@@ -3067,18 +3316,38 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_ExistentialMetatype(
   if (!tr_ts)
     return false;
 
-  auto type_ref_or_err =
-      reflection_ctx->ReadTypeFromMetadata(ptr, tr_ts->GetDescriptorFinder());
-  if (!type_ref_or_err) {
-    LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), type_ref_or_err.takeError(), "{0}");
-    return false;
-  }
-
-  const swift::reflection::TypeRef &type_ref = *type_ref_or_err;
+  auto flavor =
+      SwiftLanguageRuntime::GetManglingFlavor(meta_type.GetMangledTypeName());
 
   using namespace swift::Demangle;
   Demangler dem;
-  NodePointer node = type_ref.getDemangling(dem);
+  NodePointer node = nullptr;
+  if (flavor == swift::Mangle::ManglingFlavor::Default) {
+    ThreadSafeReflectionContext reflection_ctx = GetReflectionContext();
+    if (!reflection_ctx)
+      return false;
+
+    auto type_ref_or_err =
+        reflection_ctx->ReadTypeFromMetadata(ptr, tr_ts->GetDescriptorFinder());
+    if (!type_ref_or_err) {
+      LLDB_LOG_ERRORV(
+          GetLog(LLDBLog::Types), type_ref_or_err.takeError(),
+          "[GetDynamicTypeAndAddress_ExistentialMetatype] failed {0}");
+      return false;
+    }
+    node = type_ref_or_err->getDemangling(dem);
+  } else {
+    auto type_or_err = GetTypeFromMetadataAddressEmbedded(ptr, *tr_ts);
+    if (!type_or_err) {
+      LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), type_or_err.takeError(),
+                      "[GetDynamicTypeAndAddress_ExistentialMetatype] Embedded "
+                      " failed {0}");
+      return false;
+    }
+    node = swift_demangle::GetDemangledTypeMangling(
+        dem, ConstString(type_or_err->GetMangledTypeName()).GetStringRef());
+  }
+
   // Wrap the resolved type in a metatype again for the data formatter to
   // recognize.
   if (!node || node->getKind() != Node::Kind::Type)
@@ -3086,12 +3355,9 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_ExistentialMetatype(
   NodePointer wrapped = dem.createNode(Node::Kind::Type);
   NodePointer meta = dem.createNode(Node::Kind::Metatype);
   meta->addChild(node, dem);
-  wrapped->addChild(meta,dem);
+  wrapped->addChild(meta, dem);
 
-  auto flavor =
-      SwiftLanguageRuntime::GetManglingFlavor(meta_type.GetMangledTypeName());
-  meta_type =
-      tss->GetTypeSystemSwiftTypeRef()->RemangleAsType(dem, wrapped, flavor);
+  meta_type = tr_ts->RemangleAsType(dem, wrapped, flavor);
   class_type_or_name.SetCompilerType(meta_type);
   address.SetRawAddress(ptr);
   value_type = Value::ValueType::LoadAddress;
@@ -3137,7 +3403,7 @@ SwiftLanguageRuntime::GetTypeMetadataForTypeNameAndFrame(StringRef mdvar_name,
   if (!var_list)
     return {};
 
-  VariableSP var_sp(var_list->FindVariable(ConstString(mdvar_name)));
+  VariableSP var_sp(var_list->FindVariable(mdvar_name));
   if (!var_sp)
     return {};
 
@@ -3152,7 +3418,7 @@ SwiftLanguageRuntime::GetTypeMetadataForTypeNameAndFrame(StringRef mdvar_name,
   if (!scratch_type)
     return {};
   metadata_ptr_var_sp = ValueObjectCast::Create(
-      *metadata_ptr_var_sp, ConstString(mdvar_name), *scratch_type);
+      *metadata_ptr_var_sp, mdvar_name.str(), *scratch_type);
   if (!metadata_ptr_var_sp)
     return {};
 
@@ -3208,14 +3474,16 @@ CompilerType SwiftLanguageRuntime::BindGenericTypeParameters(
   }
 
   Demangler dem;
-  NodePointer unbound_node =
-      dem.demangleSymbol(unbound_type.GetMangledTypeName().GetStringRef());
+  NodePointer unbound_node = dem.demangleSymbol(
+      ConstString(unbound_type.GetMangledTypeName()).GetStringRef());
 
   auto tr_ts = ts->GetTypeSystemSwiftTypeRef();
   if (!tr_ts)
     return unbound_type;
 
-  auto type_ref_or_err = reflection_ctx->GetTypeRef(dem, unbound_node);
+  auto flavor = SwiftLanguageRuntime::GetManglingFlavor(
+      unbound_type.GetMangledTypeName());
+  auto type_ref_or_err = reflection_ctx->GetTypeRef(dem, unbound_node, flavor);
   if (!type_ref_or_err) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Expressions | LLDBLog::Types),
                    type_ref_or_err.takeError(),
@@ -3242,7 +3510,7 @@ CompilerType SwiftLanguageRuntime::BindGenericTypeParameters(
     }
 
     auto type_ref_or_err =
-        reflection_ctx->GetTypeRef(type.GetMangledTypeName().GetStringRef());
+        reflection_ctx->GetTypeRef(type.GetMangledTypeName());
     if (!type_ref_or_err) {
       LLDB_LOG_ERROR(
           GetLog(LLDBLog::Expressions | LLDBLog::Types),
@@ -3260,7 +3528,7 @@ CompilerType SwiftLanguageRuntime::BindGenericTypeParameters(
 
   // Apply the substitutions.
   auto bound_type_ref_or_err = reflection_ctx->ApplySubstitutions(
-      type_ref, substitutions, tr_ts->GetDescriptorFinder());
+      type_ref, substitutions, flavor, tr_ts->GetDescriptorFinder());
   if (!bound_type_ref_or_err) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Expressions | LLDBLog::Types),
                    bound_type_ref_or_err.takeError(),
@@ -3269,10 +3537,7 @@ CompilerType SwiftLanguageRuntime::BindGenericTypeParameters(
   }
 
   NodePointer node = bound_type_ref_or_err->getDemangling(dem);
-  return ts->GetTypeSystemSwiftTypeRef()->RemangleAsType(
-      dem, node,
-      SwiftLanguageRuntime::GetManglingFlavor(
-          unbound_type.GetMangledTypeName()));
+  return ts->GetTypeSystemSwiftTypeRef()->RemangleAsType(dem, node, flavor);
 }
 
 llvm::Expected<CompilerType>
@@ -3295,6 +3560,9 @@ SwiftLanguageRuntime::BindGenericTypeParameters(StackFrame &stack_frame,
   NodePointer canonical = TypeSystemSwiftTypeRef::GetStaticSelfType(
       dem, dem.demangleSymbol(mangled_name.GetStringRef()));
   canonical = ts.DesugarNode(dem, canonical);
+
+  auto flavor =
+      SwiftLanguageRuntime::GetManglingFlavor(mangled_name.GetStringRef());
 
   // Build the list of type substitutions.
   swift::reflection::GenericArgumentMap substitutions;
@@ -3323,8 +3591,6 @@ SwiftLanguageRuntime::BindGenericTypeParameters(StackFrame &stack_frame,
 
     substitutions.insert({{depth, index}, &*type_ref_or_err});
   });
-  auto flavor =
-      SwiftLanguageRuntime::GetManglingFlavor(mangled_name.GetStringRef());
 
   // Nothing to do if there are no type parameters.
   auto get_canonical = [&]() {
@@ -3338,7 +3604,7 @@ SwiftLanguageRuntime::BindGenericTypeParameters(StackFrame &stack_frame,
     return get_canonical();
 
   // Build a TypeRef from the demangle tree.
-  auto type_ref_or_err = reflection_ctx->GetTypeRef(dem, canonical);
+  auto type_ref_or_err = reflection_ctx->GetTypeRef(dem, canonical, flavor);
   if (!type_ref_or_err)
     return llvm::joinErrors(
         llvm::createStringError("cannot bind generic parameters"),
@@ -3347,7 +3613,7 @@ SwiftLanguageRuntime::BindGenericTypeParameters(StackFrame &stack_frame,
 
   // Apply the substitutions.
   auto bound_type_ref_or_err = reflection_ctx->ApplySubstitutions(
-      type_ref, substitutions, ts.GetDescriptorFinder());
+      type_ref, substitutions, flavor, ts.GetDescriptorFinder());
   if (!bound_type_ref_or_err)
     return bound_type_ref_or_err.takeError();
   auto &bound_type_ref = *bound_type_ref_or_err;
@@ -3392,8 +3658,8 @@ SwiftLanguageRuntime::BindGenericTypeParameters(StackFrame &stack_frame,
   auto sc = stack_frame.GetSymbolContext(lldb::eSymbolContextEverything);
   if (auto ts =
           base_type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwiftTypeRef>())
-    return BindGenericTypeParameters(stack_frame, *ts,
-                                     base_type.GetMangledTypeName());
+    return BindGenericTypeParameters(
+        stack_frame, *ts, ConstString(base_type.GetMangledTypeName()));
   return BindGenericTypeParametersRemoteAST(stack_frame, base_type);
 }
 
@@ -3425,7 +3691,7 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Value(
       bound_type.GetByteSize(exe_ctx.GetBestExecutionContextScope()));
   if (!size)
     return false;
-  auto [val_address, address_type] = in_value.GetAddressOf(true);
+  auto [val_address, address_type] = in_value.GetAddressOf(false);
   // If we couldn't find a load address, but the value object has a local
   // buffer, use that.
   if (val_address == LLDB_INVALID_ADDRESS && address_type == eAddressTypeHost) {
@@ -3445,7 +3711,16 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_Value(
     local_buffer = in_value_buffer;
     return true;
   }
-  if (*size && (!val_address || val_address == LLDB_INVALID_ADDRESS))
+  if (val_address == LLDB_INVALID_ADDRESS) {
+    if (*size) {
+      return false;
+    }
+    // This is a zero-sized type so there is nothing to read. Report it as load
+    // address (this is safe because val_address is LLDB_INVALID_ADDRESS) so the
+    // generic type parameters are still bound.
+    address_type = eAddressTypeLoad;
+  }
+  if (*size && !val_address)
     return false;
 
   value_type = Value::GetValueTypeFromAddressType(address_type);
@@ -3513,8 +3788,8 @@ Value::ValueType SwiftLanguageRuntime::GetValueType(
       if (ThreadSafeReflectionContext reflection_ctx = GetReflectionContext()) {
         std::optional<bool> is_inlined =
             reflection_ctx->IsValueInlinedInExistentialContainer(
-                remote_existential);
-
+                remote_existential,
+                GetManglingFlavor(static_type.GetMangledTypeName()));
 
         // An error has occurred when trying to read value witness table,
         // default to treating it as pointer.
@@ -3545,6 +3820,10 @@ Value::ValueType SwiftLanguageRuntime::GetValueType(
       // ObjC classes
       if (dynamic_type_flags.AllClear(eTypeIsPointer | eTypeIsReference |
                                       eTypeInstanceIsPointer))
+        return Value::ValueType::LoadAddress;
+      // The runtime vends the location of a foreign reference too, because
+      // it has no Swift metadata to find the object with.
+      if (TypeSystemSwift::IsForeignReferenceType(dynamic_type))
         return Value::ValueType::LoadAddress;
     }
 
@@ -3659,10 +3938,10 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_ClangType(
                                               value_type, local_buffer))
     return false;
 
-  StringRef dyn_name = dyn_class_type_or_name.GetName().GetStringRef();
+  std::string dyn_name = dyn_class_type_or_name.GetName();
   // If this is an Objective-C runtime value, skip; this is handled elsewhere.
   if (swift::Demangle::isOldFunctionTypeMangling(dyn_name) ||
-      dyn_name.starts_with("__NS"))
+      StringRef(dyn_name).starts_with("__NS"))
     return false;
 
   SwiftNominalType swift_class;
@@ -3682,8 +3961,7 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress_ClangType(
   {
     auto type = in_value.GetCompilerType();
     std::optional<swift::Mangle::ManglingFlavor> mangling_flavor =
-        SwiftLanguageRuntime::GetManglingFlavor(
-            type.GetMangledTypeName().GetStringRef());
+        SwiftLanguageRuntime::GetManglingFlavor(type.GetMangledTypeName());
     if (!mangling_flavor)
       return false;
 
@@ -3788,6 +4066,9 @@ static bool CouldHaveDynamicValue(ValueObject &in_value) {
   CompilerType var_type(in_value.GetCompilerType());
   Flags var_type_flags(var_type.GetTypeInfo());
   if (var_type_flags.AllSet(eTypeIsSwift | eTypeInstanceIsPointer)) {
+    // Clang objects have no Swift metadata to read a dynamic type from.
+    if (TypeSystemSwift::IsForeignReferenceType(var_type))
+      return false;
     // Swift class instances are actually pointers, but base class instances
     // are inlined at offset 0 in the class data. If we just let base classes
     // be dynamic, it would cause an infinite recursion. So we would usually
@@ -3865,12 +4146,19 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress(
     success = GetDynamicTypeAndAddress_Pack(in_value, val_type, use_dynamic,
                                             class_type_or_name, address,
                                             static_value_type);
-  else if (type_info.AnySet(eTypeIsClass) ||
-           type_info.AllSet(eTypeIsBuiltIn | eTypeIsPointer | eTypeHasValue))
+  else if (type_info.AnySet(eTypeIsClass))
     success = GetDynamicTypeAndAddress_Class(in_value, val_type, use_dynamic,
                                              class_type_or_name, address,
                                              static_value_type, local_buffer);
-  else if (type_info.AllSet(eTypeIsMetatype | eTypeIsProtocol)) {
+  else if (type_info.AllSet(eTypeIsBuiltIn | eTypeIsPointer | eTypeHasValue)) {
+    // A tagged Builtin.BridgeObject is a value whose bits are interpreted by
+    // the enclosing type, not an object reference.
+    if (IsTaggedBridgeObject(in_value, val_type))
+      return false;
+    success = GetDynamicTypeAndAddress_Class(in_value, val_type, use_dynamic,
+                                             class_type_or_name, address,
+                                             static_value_type, local_buffer);
+  } else if (type_info.AllSet(eTypeIsMetatype | eTypeIsProtocol)) {
     success = GetDynamicTypeAndAddress_ExistentialMetatype(
         in_value, val_type, use_dynamic, class_type_or_name, address,
         static_value_type);
@@ -3900,7 +4188,10 @@ bool SwiftLanguageRuntime::GetDynamicTypeAndAddress(
     }
 
     Flags subst_type_info(bound_type.GetTypeInfo());
-    if (subst_type_info.AnySet(eTypeIsClass)) {
+    // A foreign reference has no Swift metadata, so its bound type is its
+    // dynamic type.
+    if (subst_type_info.AnySet(eTypeIsClass) &&
+        !TypeSystemSwift::IsForeignReferenceType(bound_type)) {
       success = GetDynamicTypeAndAddress_Class(
           in_value, bound_type, use_dynamic, class_type_or_name, address,
           static_value_type, local_buffer);
@@ -3978,7 +4269,8 @@ SwiftLanguageRuntime::FixUpDynamicType(const TypeAndOrName &type_and_or_name,
 bool SwiftLanguageRuntime::IsTaggedPointer(lldb::addr_t addr,
                                            CompilerType type) {
   Demangler dem;
-  auto *root = dem.demangleSymbol(type.GetMangledTypeName().GetStringRef());
+  auto *root =
+      dem.demangleSymbol(ConstString(type.GetMangledTypeName()).GetStringRef());
   using Kind = Node::Kind;
   auto *unowned_node = swift_demangle::ChildAtPath(
       root, {Kind::TypeMangling, Kind::Type, Kind::Unowned});
@@ -4005,7 +4297,11 @@ bool SwiftLanguageRuntime::IsTaggedPointer(lldb::addr_t addr,
 }
 
 std::pair<lldb::addr_t, bool>
-SwiftLanguageRuntime::FixupPointerValue(lldb::addr_t addr, CompilerType type) {
+SwiftLanguageRuntime::StripPointerValue(lldb::addr_t addr, CompilerType type) {
+  // A pointer to a Clang object has no spare bits.
+  if (TypeSystemSwift::IsForeignReferenceType(type))
+    return {addr, false};
+
   // Check for an unowned Darwin Objective-C reference.
   if (IsTaggedPointer(addr, type)) {
     // Clear the discriminator bit to get at the pointer to Objective-C object.
@@ -4018,6 +4314,8 @@ SwiftLanguageRuntime::FixupPointerValue(lldb::addr_t addr, CompilerType type) {
   llvm::Triple triple = target.GetArchitecture().GetTriple();
   switch (triple.getArch()) {
   case llvm::Triple::ArchType::aarch64:
+    if (triple.isAndroid())
+      return {addr & ~SWIFT_ABI_ANDROID_ARM64_SWIFT_SPARE_BITS_MASK, false};
     return {addr & ~SWIFT_ABI_ARM64_SWIFT_SPARE_BITS_MASK, false};
   case llvm::Triple::ArchType::arm:
     return {addr & ~SWIFT_ABI_ARM_SWIFT_SPARE_BITS_MASK, false};
@@ -4035,6 +4333,16 @@ SwiftLanguageRuntime::FixupPointerValue(lldb::addr_t addr, CompilerType type) {
   return {addr, false};
 }
 
+llvm::Expected<lldb::addr_t>
+SwiftLanguageRuntime::FixupPointerValue(lldb::addr_t pointer,
+                                        CompilerType type) {
+  auto [addr, needs_deref] = StripPointerValue(pointer, type);
+  if (!needs_deref)
+    return addr;
+  // Read the pointer to the Objective-C object.
+  return GetProcess().ReadPointerFromMemory(addr);
+}
+
 lldb::addr_t SwiftLanguageRuntime::FixupAddress(lldb::addr_t addr,
                                                 CompilerType type,
                                                 Status &error) {
@@ -4042,7 +4350,7 @@ lldb::addr_t SwiftLanguageRuntime::FixupAddress(lldb::addr_t addr,
   // If yes, return the fixed-up address we just read.
   lldb::addr_t stripped_addr = LLDB_INVALID_ADDRESS;
   bool extra_deref;
-  std::tie(stripped_addr, extra_deref) = FixupPointerValue(addr, type);
+  std::tie(stripped_addr, extra_deref) = StripPointerValue(addr, type);
   if (extra_deref) {
     Target &target = GetProcess().GetTarget();
     size_t ptr_size = GetProcess().GetAddressByteSize();
@@ -4076,7 +4384,7 @@ SwiftLanguageRuntime::GetTypeRef(CompilerType type,
     LLDB_LOGF(log,
               "[SwiftLanguageRuntime::GetTypeRef] Getting typeref for "
               "type: %s\n",
-              type.GetMangledTypeName().GetCString());
+              type.GetMangledTypeName().c_str());
 
   auto ts = type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwift>();
   if (!ts)
@@ -4094,7 +4402,7 @@ SwiftLanguageRuntime::GetTypeRef(CompilerType type,
   if (!type_ref_or_err)
     return llvm::joinErrors(
         llvm::createStringError("cannot get typeref for type %s",
-                                type.GetMangledTypeName().GetCString()),
+                                type.GetMangledTypeName().c_str()),
         type_ref_or_err.takeError());
 
   if (log && log->GetVerbose()) {
@@ -4221,8 +4529,53 @@ bool SwiftLanguageRuntime::IsStoredInlineInBuffer(CompilerType type) {
     return true;
   }
 
+  // This must agree with TargetValueWitnessTable::isValueInline() in the
+  // Swift runtime. A value buffer is NumWords_ValueBuffer pointers in size
+  // and pointer-aligned.
   auto &type_info = *type_info_or_err;
-  return type_info.isBitwiseTakable() && type_info.getSize() <= 24;
+  uint32_t ptr_size = GetProcess().GetAddressByteSize();
+  return type_info.isBitwiseTakable() &&
+         type_info.getSize() <= swift::NumWords_ValueBuffer * ptr_size &&
+         type_info.getAlignment() <= ptr_size;
+}
+
+llvm::Error SwiftLanguageRuntime::FixupVariableLocation(Variable &variable,
+                                                        Value &value) {
+  // Report why the size of the variable's type is unknown, instead of
+  // presenting a variable that has no readable value.
+  if (CompilerType type = value.GetCompilerType())
+    if (llvm::Expected<uint64_t> size = type.GetByteSize(&GetProcess()); !size)
+      return size.takeError();
+
+  // Resilient globals are stored in a fixed-size buffer. Values that don't
+  // fit are boxed on the heap and the buffer holds a pointer to the box.
+  if (value.GetValueType() != Value::ValueType::FileAddress)
+    return llvm::Error::success();
+  Type *type = variable.GetType();
+  if (!type ||
+      !type->GetForwardCompilerType()
+           .GetTypeSystem()
+           .isa_and_nonnull<TypeSystemSwift>() ||
+      !TypePayloadSwift(type->GetPayload()).IsFixedValueBuffer() ||
+      IsStoredInlineInBuffer(value.GetCompilerType()))
+    return llvm::Error::success();
+
+  SymbolContextScope *scs = variable.GetSymbolContextScope();
+  ModuleSP module_sp = scs ? scs->CalculateSymbolContextModule() : nullptr;
+  if (!module_sp)
+    return llvm::createStringError("fixed-size buffer has no module");
+
+  Address buffer(value.GetScalar().ULongLong(LLDB_INVALID_ADDRESS),
+                 module_sp->GetSectionList());
+  Process &process = GetProcess();
+  Status error;
+  lldb::addr_t box = process.GetTarget().ReadUnsignedIntegerFromMemory(
+      buffer, process.GetAddressByteSize(), LLDB_INVALID_ADDRESS, error);
+  if (error.Fail())
+    return error.takeError();
+  value.GetScalar() = box;
+  value.SetValueType(Value::ValueType::LoadAddress);
+  return llvm::Error::success();
 }
 
 llvm::Expected<CompilerType>
@@ -4240,7 +4593,7 @@ SwiftLanguageRuntime::ResolveTypeAlias(CompilerType alias) {
   auto flavor = SwiftLanguageRuntime::GetManglingFlavor(alias.GetMangledTypeName());
   // Extract the mangling of the alias type's parent type and its
   // generic substitutions if any.
-  auto mangled = alias.GetMangledTypeName().GetStringRef();
+  std::string mangled = alias.GetMangledTypeName();
   NodePointer type = swift_demangle::GetDemangledType(dem, mangled);
   if (!type || type->getKind() != Node::Kind::TypeAlias ||
       type->getNumChildren() != 2)
@@ -4338,7 +4691,7 @@ SwiftLanguageRuntime::ResolveTypeAlias(CompilerType alias) {
         substitutions.insert({{0, idx++}, &type_ref});
       }
       auto type_ref_or_err = reflection_ctx->ApplySubstitutions(
-          *type_ref, substitutions, tr_ts->GetDescriptorFinder());
+          *type_ref, substitutions, flavor, tr_ts->GetDescriptorFinder());
       if (!type_ref_or_err) {
         LLDB_LOG_ERRORV(GetLog(LLDBLog::Types), type_ref_or_err.takeError(),
                         "{0}");
@@ -4390,17 +4743,37 @@ SwiftLanguageRuntime::GetBitAlignment(CompilerType type,
   return type_info_or_err->getAlignment() * 8;
 }
 
-bool SwiftLanguageRuntime::IsAllowedRuntimeValue(ConstString name) {
-  return name.GetStringRef() == "self";
+bool SwiftLanguageRuntime::IsAllowedRuntimeValue(llvm::StringRef name) {
+  return name == "self";
 }
 
 bool SwiftLanguageRuntime::CouldHaveDynamicValue(ValueObject &in_value) {
   return ::CouldHaveDynamicValue(in_value);
 }
 
+/// Returns whether \p target is the Swift REPL.
+static bool IsSwiftREPL(Target &target) {
+  return target.GetDebugger().REPLIsActive() &&
+         target.GetProcessLaunchInfo().GetArg0().ends_with("repl_swift");
+}
+
+bool SwiftLanguageRuntime::IsPreferredLanguageRuntimeFor(
+    ValueObject &in_value) {
+  // Resolve Objective-C objects in Swift code, including the Swift REPL, as
+  // Swift objects.
+  if (in_value.GetObjectRuntimeLanguage() != eLanguageTypeObjC)
+    return false;
+  ExecutionContext exe_ctx(in_value.GetExecutionContextRef());
+  if (StackFrame *frame = exe_ctx.GetFramePtr())
+    if (frame->GetLanguage().name == llvm::dwarf::DW_LNAME_Swift)
+      return true;
+  Target *target = exe_ctx.GetTargetPtr();
+  return target && IsSwiftREPL(*target);
+}
+
 CompilerType
 SwiftLanguageRuntime::GetConcreteType(ExecutionContextScope *exe_scope,
-                                      ConstString abstract_type_name) {
+                                      llvm::StringRef abstract_type_name) {
   if (!exe_scope)
     return CompilerType();
 
@@ -4409,7 +4782,7 @@ SwiftLanguageRuntime::GetConcreteType(ExecutionContextScope *exe_scope,
     return CompilerType();
 
   SwiftLanguageRuntime::MetadataPromiseSP promise_sp(
-      GetPromiseForTypeNameAndFrame(abstract_type_name.GetCString(), frame));
+      GetPromiseForTypeNameAndFrame(abstract_type_name, frame));
   if (!promise_sp)
     return CompilerType();
 

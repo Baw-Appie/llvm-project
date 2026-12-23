@@ -7,8 +7,8 @@ class TestSwiftSharedStringStorage(TestBase):
     NO_DEBUG_INFO_TESTCASE = True
 
     @requireNotEmbeddedSwift
-    @swiftTest
-    @skipUnlessFoundation
+    @swiftClangImporterTest
+    @requireObjCFoundation
     def test(self):
         """Non-ASCII strings bridged to NSString/CFString are backed by
         __SharedStringStorage. Check that the data formatter decodes them,

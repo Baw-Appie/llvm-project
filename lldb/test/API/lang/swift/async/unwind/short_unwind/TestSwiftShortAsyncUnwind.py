@@ -8,9 +8,8 @@ class TestSwiftAsyncUnwind(lldbtest.TestBase):
 
     mydir = lldbtest.TestBase.compute_mydir(__file__)
 
-    @requireNotEmbeddedSwift
+    @skipEmbeddedSwiftOnLinux
     @swiftTest
-    @skipIf(oslist=["windows",])
     def test(self):
         """Test async unwinding with short backtraces work properly"""
         self.build()

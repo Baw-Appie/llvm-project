@@ -60,8 +60,8 @@ swift::SILValue SwiftSILManipulator::emitLValueForVariable(
   swift::CanType unsafe_mutable_pointer_can_type =
       struct_argument->getType().getASTType();
 
-  swift::BoundGenericStructType *unsafe_mutable_pointer_struct_type =
-      llvm::cast<swift::BoundGenericStructType>(
+  swift::StructType *unsafe_mutable_pointer_struct_type =
+      llvm::cast<swift::StructType>(
           unsafe_mutable_pointer_can_type.getPointer());
   swift::StructDecl *unsafe_mutable_pointer_struct_decl =
       unsafe_mutable_pointer_struct_type->getDecl();
@@ -105,7 +105,7 @@ swift::SILValue SwiftSILManipulator::emitLValueForVariable(
                            swift::LoadOwnershipQualifier::Trivial);
   auto type = var->getTypeInContext();
   auto loweredType = converter.getLoweredRValueType(
-      swift::TypeExpansionContext::minimal(), type);
+      function.getTypeExpansionContext(), type);
 
   // The fact that self is unowned is not preserved in the inner
   // lldb_expr function. By casting the value to $*@sil_unowned ...
@@ -122,6 +122,14 @@ swift::SILValue SwiftSILManipulator::emitLValueForVariable(
           null_loc, pointer_to_variable,
           swift::SILType::getPrimitiveAddressType(var_type),
           /*isStrict*/ true);
+
+  // SIL diagnostics find a variable's name through its debug_value.
+  swift::SILDebugVariable debug_var(var->getName().str(), var->isLet(),
+                                    /*ArgNo=*/0);
+  debug_var.DIExpr.prependElements({swift::SILDIExprElement::createOperator(
+      swift::SILDIExprOperator::Dereference)});
+  m_builder.createDebugValue(swift::RegularLocation(var), address_of_variable,
+                             debug_var);
 
   if (info.needs_init) {
     info.needs_init = false;

@@ -265,6 +265,7 @@ void Thread::DestroyThread() {
   std::lock_guard<std::recursive_mutex> guard(m_frame_mutex);
   m_curr_frames_sp.reset();
   m_prev_frames_sp.reset();
+  m_prev_unwinder_frames_sp.reset();
   m_unwinder_frames_sp.reset();
   m_frame_providers.clear();
   m_provider_chain_ids.clear();
@@ -353,18 +354,11 @@ void Thread::FrameSelectedCallback(StackFrame *frame) {
 
   if (frame->HasDebugInformation() &&
       (GetProcess()->GetWarningsOptimization() ||
-       GetProcess()->GetWarningsUnsupportedLanguage()
-#ifdef LLDB_ENABLE_SWIFT
-       || GetProcess()->GetWarningsToolchainMismatch()
-#endif
-           )) {
+       GetProcess()->GetWarningsUnsupportedLanguage())) {
     SymbolContext sc =
         frame->GetSymbolContext(eSymbolContextFunction | eSymbolContextModule);
     GetProcess()->PrintWarningOptimization(sc);
     GetProcess()->PrintWarningUnsupportedLanguage(sc);
-#ifdef LLDB_ENABLE_SWIFT
-    GetProcess()->PrintWarningToolchainMismatch(sc);
-#endif
   }
 }
 
@@ -393,12 +387,8 @@ lldb::StopInfoSP Thread::GetStopInfo() {
   if (have_valid_stop_info && !plan_overrides_trace && !plan_failed) {
     return m_stop_info_sp;
   } else if (completed_plan_sp) {
-    bool is_swift_error_value;
-    lldb::ValueObjectSP return_value_sp =
-        GetReturnValueObject(&is_swift_error_value);
     return StopInfo::CreateStopReasonWithPlan(
-        completed_plan_sp, return_value_sp, GetExpressionVariable(),
-        is_swift_error_value);
+        completed_plan_sp, GetReturnValue(), GetExpressionVariable());
   } else {
     GetPrivateStopInfo();
     return m_stop_info_sp;
@@ -664,7 +654,7 @@ bool Thread::SetupToStepOverBreakpointIfNeeded(RunDirection direction) {
     lldb::RegisterContextSP reg_ctx_sp(GetRegisterContext());
     ProcessSP process_sp(GetProcess());
     if (reg_ctx_sp && process_sp && direction == eRunForward) {
-      const addr_t thread_pc = reg_ctx_sp->GetPC();
+      const ProcessAddress thread_pc = reg_ctx_sp->GetPCProcessAddress();
       BreakpointSiteSP bp_site_sp =
           process_sp->GetBreakpointSiteList().FindByAddress(thread_pc);
       // If we're at a BreakpointSite which we have either
@@ -817,13 +807,12 @@ bool Thread::ShouldStop(Event *event_ptr) {
   // thread caused the process to stop. NOTE: this must take place before the
   // plan is moved from the current plan stack to the completed plan stack.
   if (!ThreadStoppedForAReason()) {
-    LLDB_LOGF(log,
-              "Thread::%s for tid = 0x%4.4" PRIx64 " 0x%4.4" PRIx64
-              ", pc = 0x%16.16" PRIx64
-              ", should_stop = 0 (ignore since no stop reason)",
-              __FUNCTION__, GetID(), GetProtocolID(),
-              GetRegisterContext() ? GetRegisterContext()->GetPC()
-                                   : LLDB_INVALID_ADDRESS);
+    LLDB_LOG(log,
+             "Thread::{0} for tid = {1:x4} {2:x4}, pc = {3}, should_stop = 0 "
+             "(ignore since no stop reason)",
+             __FUNCTION__, GetID(), GetProtocolID(),
+             GetRegisterContext() ? GetRegisterContext()->GetPCProcessAddress()
+                                  : ProcessAddress());
     return false;
   }
 
@@ -831,12 +820,10 @@ bool Thread::ShouldStop(Event *event_ptr) {
   SetShouldRunBeforePublicStop(false);
 
   if (log) {
-    LLDB_LOGF(log,
-              "Thread::%s(%p) for tid = 0x%4.4" PRIx64 " 0x%4.4" PRIx64
-              ", pc = 0x%16.16" PRIx64,
-              __FUNCTION__, static_cast<void *>(this), GetID(), GetProtocolID(),
-              GetRegisterContext() ? GetRegisterContext()->GetPC()
-                                   : LLDB_INVALID_ADDRESS);
+    LLDB_LOG(log, "Thread::{0}({1}) for tid = {2:x4} {3:x4}, pc = {4}",
+             __FUNCTION__, static_cast<void *>(this), GetID(), GetProtocolID(),
+             GetRegisterContext() ? GetRegisterContext()->GetPCProcessAddress()
+                                  : ProcessAddress());
     LLDB_LOGF(log, "^^^^^^^^ Thread::ShouldStop Begin ^^^^^^^^");
     StreamString s;
     s.IndentMore();
@@ -956,6 +943,9 @@ bool Thread::ShouldStop(Event *event_ptr) {
             override_stop = true;
             LLDB_LOGF(log, "Plan %s auto-continue: true.",
                       current_plan->GetName());
+            // The ShouldAutoContinue contract: subsequent plans are not asked.
+            PopPlan();
+            break;
           }
 
           // If a Controlling Plan wants to stop, we let it. Otherwise, see if
@@ -1193,20 +1183,6 @@ ThreadPlan *Thread::GetCurrentPlan() const {
   return GetPlans().GetCurrentPlan().get();
 }
 
-ValueObjectSP Thread::GetReturnValueObject(bool *is_swift_error_value) {
-  if (is_swift_error_value)
-    *is_swift_error_value = false;
-    
-  bool is_error;
-  ValueObjectSP return_valobj_sp = GetPlans().GetReturnValueObject(is_error);
-  if (return_valobj_sp) {
-    if (is_swift_error_value)
-      *is_swift_error_value = is_error;
-    return return_valobj_sp;
-  }
-  return ValueObjectSP();
-}
-
 bool Thread::IsRunningCallFunctionPlan() const {
   for (ThreadPlan *plan = GetCurrentPlan(); plan;
        plan = GetPreviousPlan(plan)) {
@@ -1218,6 +1194,10 @@ bool Thread::IsRunningCallFunctionPlan() const {
 
 ThreadPlanSP Thread::GetCompletedPlan() const {
   return GetPlans().GetCompletedPlan();
+}
+
+ThreadPlanReturnValue Thread::GetReturnValue() const {
+  return GetPlans().GetReturnValue();
 }
 
 ExpressionVariableSP Thread::GetExpressionVariable() const {
@@ -1477,7 +1457,7 @@ ThreadPlanSP Thread::QueueThreadPlanForRunToAddress(bool abort_other_plans,
 }
 
 ThreadPlanSP Thread::QueueThreadPlanForStepUntil(
-    bool abort_other_plans, llvm::ArrayRef<addr_t> address_list,
+    bool abort_other_plans, llvm::ArrayRef<ProcessAddress> address_list,
     bool stop_other_threads, uint32_t frame_idx, Status &status) {
   ThreadPlanSP thread_plan_sp = std::make_shared<ThreadPlanStepUntil>(
       *this, address_list, stop_other_threads, frame_idx);
@@ -1620,7 +1600,7 @@ StackFrameListSP Thread::GetStackFrameList() {
   if (!policy.capabilities.can_load_frame_providers) {
     if (!m_unwinder_frames_sp)
       m_unwinder_frames_sp = std::make_shared<StackFrameList>(
-          *this, m_prev_frames_sp, true, /*provider_id=*/0);
+          *this, m_prev_unwinder_frames_sp, true, /*provider_id=*/0);
     return m_unwinder_frames_sp;
   }
 
@@ -1681,7 +1661,7 @@ StackFrameListSP Thread::GetStackFrameList() {
   if (!m_curr_frames_sp) {
     // No provider - use normal unwinder frames with stable ID = 0.
     m_unwinder_frames_sp = std::make_shared<StackFrameList>(
-        *this, m_prev_frames_sp, true, /*provider_id=*/0);
+        *this, m_prev_unwinder_frames_sp, true, /*provider_id=*/0);
     m_curr_frames_sp = m_unwinder_frames_sp;
   } else {
     // Register this frame list by its identifier for later lookup.
@@ -1722,9 +1702,8 @@ llvm::Error Thread::LoadScriptedFrameProvider(
   StackFrameListSP input_frames;
   if (m_frame_providers.empty()) {
     // First provider gets real unwinder frames with stable ID = 0.
-    m_unwinder_frames_sp =
-        std::make_shared<StackFrameList>(*this, m_prev_frames_sp, true,
-                                         /*provider_id=*/0);
+    m_unwinder_frames_sp = std::make_shared<StackFrameList>(
+        *this, m_prev_unwinder_frames_sp, true, /*provider_id=*/0);
     input_frames = m_unwinder_frames_sp;
   } else {
     // Subsequent providers wrap the previous provider.
@@ -1796,6 +1775,7 @@ void Thread::ClearScriptedFrameProvider() {
   m_unwinder_frames_sp.reset();
   m_curr_frames_sp.reset();
   m_prev_frames_sp.reset();
+  m_prev_unwinder_frames_sp.reset();
 }
 
 std::optional<addr_t> Thread::GetPreviousFrameZeroPC() {
@@ -1819,12 +1799,14 @@ void Thread::ClearStackFrames() {
   if (RegisterContextSP reg_ctx_sp = GetRegisterContext())
     m_prev_framezero_pc = reg_ctx_sp->GetPC();
 
-  // Only store away the old "reference" StackFrameList if we got all its
+  // Only store away the old "reference" StackFrameLists if we got all their
   // frames:
   // FIXME: At some point we can try to splice in the frames we have fetched
   // into the new frame as we make it, but let's not try that now.
   if (m_curr_frames_sp && m_curr_frames_sp->WereAllFramesFetched())
     m_prev_frames_sp.swap(m_curr_frames_sp);
+  if (m_unwinder_frames_sp && m_unwinder_frames_sp->WereAllFramesFetched())
+    m_prev_unwinder_frames_sp = m_unwinder_frames_sp;
   m_curr_frames_sp.reset();
   m_unwinder_frames_sp.reset();
 
@@ -1838,7 +1820,14 @@ void Thread::ClearStackFrames() {
 }
 
 lldb::StackFrameSP Thread::GetFrameWithConcreteFrameIndex(uint32_t unwind_idx) {
-  return GetStackFrameList()->GetFrameWithConcreteFrameIndex(unwind_idx);
+  // A concrete frame index is the unwinder's, so search the unwinder's frame
+  // list. A frame provider's list numbers its frames differently. Getting the
+  // thread's frame list first makes sure the unwinder's list exists.
+  StackFrameListSP frames_sp = GetStackFrameList();
+  if (StackFrameListSP unwinder_frames_sp =
+          GetFrameListByIdentifier(LLDB_UNWINDER_FRAME_LIST_ID))
+    return unwinder_frames_sp->GetFrameWithConcreteFrameIndex(unwind_idx);
+  return frames_sp->GetFrameWithConcreteFrameIndex(unwind_idx);
 }
 
 Status Thread::ReturnFromFrameWithIndex(uint32_t frame_idx,
@@ -2126,6 +2115,8 @@ std::string Thread::StopReasonAsString(lldb::StopReason reason) {
     return "async interrupt";
   case eStopReasonHistoryBoundary:
     return "history boundary";
+  case eStopReasonDynamicLoader:
+    return "dynamic loader";
   }
 
   return "StopReason = " + std::to_string(reason);
@@ -2327,7 +2318,7 @@ bool Thread::IsStillAtLastBreakpointHit() {
       uint64_t value = m_stop_info_sp->GetValue();
       lldb::RegisterContextSP reg_ctx_sp(GetRegisterContext());
       if (reg_ctx_sp) {
-        lldb::addr_t pc = reg_ctx_sp->GetPC();
+        ProcessAddress pc = reg_ctx_sp->GetPCProcessAddress();
         BreakpointSiteSP bp_site_sp =
             GetProcess()->GetBreakpointSiteList().FindByAddress(pc);
         if (bp_site_sp && static_cast<break_id_t>(value) == bp_site_sp->GetID())
@@ -2488,5 +2479,6 @@ lldb::ValueObjectSP Thread::GetSiginfoValue() {
 
   DataExtractor data_extractor{data.get()->getBufferStart(), data.get()->getBufferSize(),
     process_sp->GetByteOrder(), arch.GetAddressByteSize()};
-  return ValueObjectConstResult::Create(&target, type, ConstString("__lldb_siginfo"), data_extractor);
+  return ValueObjectConstResult::Create(&target, type, "__lldb_siginfo",
+                                        data_extractor);
 }

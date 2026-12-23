@@ -21,10 +21,8 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include <optional>
 
-namespace hlfir {
 #define GEN_PASS_DEF_LOWERHLFIRINTRINSICS
 #include "flang/Optimizer/HLFIR/Passes.h.inc"
-} // namespace hlfir
 
 namespace {
 
@@ -512,38 +510,6 @@ class ArrayShiftOpConversion : public HlfirIntrinsicConversion<T> {
   }
 };
 
-class PackOpConversion : public HlfirIntrinsicConversion<hlfir::PackOp> {
-  using HlfirIntrinsicConversion<hlfir::PackOp>::HlfirIntrinsicConversion;
-
-  llvm::LogicalResult
-  matchAndRewrite(hlfir::PackOp pack,
-                  mlir::PatternRewriter &rewriter) const override {
-    fir::FirOpBuilder builder{rewriter, pack.getOperation()};
-    const mlir::Location &loc = pack->getLoc();
-
-    llvm::SmallVector<IntrinsicArgument, 3> inArgs;
-    mlir::Value array = pack.getArray();
-    inArgs.push_back({array, array.getType()});
-    mlir::Value mask = pack.getMask();
-    inArgs.push_back({mask, mask.getType()});
-    mlir::Type noneType = builder.getNoneType();
-    mlir::Value vector = pack.getVector();
-    inArgs.push_back({vector, vector ? vector.getType() : noneType});
-
-    auto *argLowering = fir::getIntrinsicArgumentLowering("pack");
-    llvm::SmallVector<fir::ExtendedValue, 3> args =
-        lowerArguments(pack, inArgs, rewriter, argLowering);
-
-    mlir::Type scalarResultType = hlfir::getFortranElementType(pack.getType());
-
-    auto [resultExv, mustBeFreed] =
-        fir::genIntrinsicCall(builder, loc, "pack", scalarResultType, args);
-
-    processReturnValue(pack, resultExv, mustBeFreed, builder, rewriter);
-    return mlir::success();
-  }
-};
-
 class ReshapeOpConversion : public HlfirIntrinsicConversion<hlfir::ReshapeOp> {
   using HlfirIntrinsicConversion<hlfir::ReshapeOp>::HlfirIntrinsicConversion;
 
@@ -575,6 +541,40 @@ class ReshapeOpConversion : public HlfirIntrinsicConversion<hlfir::ReshapeOp> {
         fir::genIntrinsicCall(builder, loc, "reshape", scalarResultType, args);
 
     processReturnValue(reshape, resultExv, mustBeFreed, builder, rewriter);
+    return mlir::success();
+  }
+};
+
+class TransferOpConversion
+    : public HlfirIntrinsicConversion<hlfir::TransferOp> {
+  using HlfirIntrinsicConversion<hlfir::TransferOp>::HlfirIntrinsicConversion;
+
+  llvm::LogicalResult
+  matchAndRewrite(hlfir::TransferOp transfer,
+                  mlir::PatternRewriter &rewriter) const override {
+    fir::FirOpBuilder builder{rewriter, transfer.getOperation()};
+    const mlir::Location &loc = transfer->getLoc();
+
+    llvm::SmallVector<IntrinsicArgument, 3> inArgs;
+    mlir::Value source = transfer.getSource();
+    inArgs.push_back({source, source.getType()});
+    mlir::Value mold = transfer.getMold();
+    inArgs.push_back({mold, mold.getType()});
+    // genTransfer identifies an absent SIZE by the number of arguments.
+    if (mlir::Value size = transfer.getSize())
+      inArgs.push_back({size, builder.getI64Type()});
+
+    auto *argLowering = fir::getIntrinsicArgumentLowering("transfer");
+    llvm::SmallVector<fir::ExtendedValue, 3> args =
+        lowerArguments(transfer, inArgs, rewriter, argLowering);
+
+    mlir::Type scalarResultType =
+        hlfir::getFortranElementType(transfer.getType());
+
+    auto [resultExv, mustBeFreed] =
+        fir::genIntrinsicCall(builder, loc, "transfer", scalarResultType, args);
+
+    processReturnValue(transfer, resultExv, mustBeFreed, builder, rewriter);
     return mlir::success();
   }
 };
@@ -687,15 +687,15 @@ public:
     mlir::ModuleOp module = this->getOperation();
     mlir::MLIRContext *context = &getContext();
     mlir::RewritePatternSet patterns(context);
-    patterns.insert<MatmulOpConversion, MatmulTransposeOpConversion,
-                    AllOpConversion, AnyOpConversion, SumOpConversion,
-                    ProductOpConversion, TransposeOpConversion,
-                    CountOpConversion, DotProductOpConversion,
-                    MaxvalOpConversion, MinvalOpConversion, MinlocOpConversion,
-                    MaxlocOpConversion, ArrayShiftOpConversion<hlfir::CShiftOp>,
-                    ArrayShiftOpConversion<hlfir::EOShiftOp>, PackOpConversion,
-                    ReshapeOpConversion, CmpCharOpConversion,
-                    CharTrimOpConversion, IndexOpConversion>(context);
+    patterns.insert<
+        MatmulOpConversion, MatmulTransposeOpConversion, AllOpConversion,
+        AnyOpConversion, SumOpConversion, ProductOpConversion,
+        TransposeOpConversion, CountOpConversion, DotProductOpConversion,
+        MaxvalOpConversion, MinvalOpConversion, MinlocOpConversion,
+        MaxlocOpConversion, ArrayShiftOpConversion<hlfir::CShiftOp>,
+        ArrayShiftOpConversion<hlfir::EOShiftOp>, ReshapeOpConversion,
+        TransferOpConversion, CmpCharOpConversion, CharTrimOpConversion,
+        IndexOpConversion>(context);
 
     // While conceptually this pass is performing dialect conversion, we use
     // pattern rewrites here instead of dialect conversion because this pass

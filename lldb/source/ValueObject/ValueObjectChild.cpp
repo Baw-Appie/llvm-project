@@ -28,7 +28,7 @@
 using namespace lldb_private;
 
 ValueObjectChild::ValueObjectChild(
-    ValueObject &parent, const CompilerType &compiler_type, ConstString name,
+    ValueObject &parent, const CompilerType &compiler_type, std::string name,
     uint64_t byte_size, int32_t byte_offset, uint32_t bitfield_bit_size,
     uint32_t bitfield_bit_offset, bool is_base_class, bool is_deref_of_parent,
     AddressType child_ptr_or_ref_addr_type, uint64_t language_flags)
@@ -38,7 +38,7 @@ ValueObjectChild::ValueObjectChild(
       m_bitfield_bit_offset(bitfield_bit_offset),
       m_is_base_class(is_base_class), m_is_deref_of_parent(is_deref_of_parent),
       m_can_update_with_invalid_exe_ctx() {
-  m_name = name;
+  m_name = std::move(name);
   SetAddressTypeOfChildren(child_ptr_or_ref_addr_type);
   SetLanguageFlags(language_flags);
 }
@@ -57,31 +57,31 @@ llvm::Expected<uint32_t> ValueObjectChild::CalculateNumChildren(uint32_t max) {
   return *children_count <= max ? *children_count : max;
 }
 
-static void AdjustForBitfieldness(ConstString &name,
+static void AdjustForBitfieldness(std::string &name,
                                   uint8_t bitfield_bit_size) {
-  if (name && bitfield_bit_size)
-    name.SetString(llvm::formatv("{0}:{1}", name, bitfield_bit_size).str());
+  if (!name.empty() && bitfield_bit_size)
+    name = llvm::formatv("{0}:{1}", name, bitfield_bit_size).str();
 }
 
-ConstString ValueObjectChild::GetTypeName() {
-  if (m_type_name.IsEmpty()) {
+std::string ValueObjectChild::GetTypeName() {
+  if (m_type_name.empty()) {
     m_type_name = GetCompilerType().GetTypeName();
     AdjustForBitfieldness(m_type_name, m_bitfield_bit_size);
   }
   return m_type_name;
 }
 
-ConstString ValueObjectChild::GetQualifiedTypeName() {
-  ConstString qualified_name = GetCompilerType().GetTypeName();
+std::string ValueObjectChild::GetQualifiedTypeName() {
+  std::string qualified_name = GetCompilerType().GetTypeName();
   AdjustForBitfieldness(qualified_name, m_bitfield_bit_size);
   return qualified_name;
 }
 
-ConstString ValueObjectChild::GetDisplayTypeName() {
+std::string ValueObjectChild::GetDisplayTypeName() {
   const SymbolContext *sc = nullptr;
   if (GetFrameSP())
     sc = &GetFrameSP()->GetSymbolContext(lldb::eSymbolContextFunction);
-  ConstString display_name = GetCompilerType().GetDisplayTypeName(sc);
+  std::string display_name = GetCompilerType().GetDisplayTypeName(sc);
   AdjustForBitfieldness(display_name, m_bitfield_bit_size);
   return display_name;
 }
@@ -117,34 +117,34 @@ bool ValueObjectChild::UpdateValue() {
       m_value.SetValueType(parent->GetValue().GetValueType());
 
       Flags parent_type_flags(parent_type.GetTypeInfo());
+      // If instances of both the parent's type and the base class are pointers,
+      // as with a Swift class and its Swift base class, the base class child's
+      // value is the parent's pointer. An Objective-C base class of a Swift
+      // class is instead stored at the address that the pointer points to.
       const bool is_instance_ptr_base =
-          ((m_is_base_class) &&
-           (parent_type_flags.AnySet(lldb::eTypeInstanceIsPointer)));
+          m_is_base_class &&
+          parent_type_flags.AnySet(lldb::eTypeInstanceIsPointer) &&
+          Flags(GetCompilerType().GetTypeInfo())
+              .AnySet(lldb::eTypeInstanceIsPointer);
 
       if (parent->GetCompilerType().ShouldTreatScalarValueAsAddress()) {
-        // BEGIN SWIFT MOD
         lldb::addr_t addr = parent->GetPointerValue().address;
-
+        // The language runtime knows how a pointer that is an instance of the
+        // parent's type refers to the instance.
         if (parent_type_flags.AnySet(lldb::eTypeInstanceIsPointer))
-          if (auto process_sp = GetProcessSP())
-            if (auto runtime = process_sp->GetLanguageRuntime(
+          if (lldb::ProcessSP process_sp = GetProcessSP())
+            if (LanguageRuntime *runtime = process_sp->GetLanguageRuntime(
                     parent_type.GetMinimumLanguage())) {
-              bool deref;
-              std::tie(addr, deref) =
-                  runtime->FixupPointerValue(addr, parent_type);
-              // The runtime will always return an address in the target.
-              // So make sure we force that here.
-              parent->SetAddressTypeOfChildren(eAddressTypeLoad);
-              if (deref) {
-                // Read the pointer to the Objective-C object.
-                Target &target = process_sp->GetTarget();
-                size_t ptr_size = process_sp->GetAddressByteSize();
-                target.ReadMemory(Address(addr), &addr, ptr_size, m_error, true);
+              if (llvm::Expected<lldb::addr_t> instance_addr =
+                      runtime->FixupPointerValue(addr, parent_type)) {
+                addr = *instance_addr;
+                // The runtime returns an address in the target.
+                parent->SetAddressTypeOfChildren(eAddressTypeLoad);
+              } else {
+                m_error = Status::FromError(instance_addr.takeError());
               }
             }
-
         m_value.GetScalar() = addr;
-        // END SWIFT MOD
 
         switch (parent->GetAddressTypeOfChildren()) {
         case eAddressTypeFile: {
@@ -155,19 +155,9 @@ bool ValueObjectChild::UpdateValue() {
             m_value.SetValueType(Value::ValueType::FileAddress);
         } break;
         case eAddressTypeLoad:
-          // BEGIN SWIFT MOD
-          // We need to detect when we cross TypeSystem boundaries,
-          // e.g. when we try to print Obj-C fields of a Swift object.
-          if (parent->GetCompilerType().GetTypeSystem()->SupportsLanguage(
-                  lldb::eLanguageTypeSwift) &&
-              GetCompilerType().GetTypeSystem()->SupportsLanguage(
-                  lldb::eLanguageTypeSwift))
-            m_value.SetValueType(is_instance_ptr_base
-                                     ? Value::ValueType::Scalar
-                                     : Value::ValueType::LoadAddress);
-          else
-            m_value.SetValueType(Value::ValueType::LoadAddress);
-          // END SWIFT MOD
+          m_value.SetValueType(is_instance_ptr_base
+                                   ? Value::ValueType::Scalar
+                                   : Value::ValueType::LoadAddress);
           break;
         case eAddressTypeHost:
           m_value.SetValueType(Value::ValueType::HostAddress);

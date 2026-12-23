@@ -21,7 +21,6 @@
 #include "lldb/Utility/Status.h"
 #include "lldb/ValueObject/ValueObject.h"
 #include "lldb/lldb-types.h"
-#include "llvm/BinaryFormat/Dwarf.h"
 
 #include <cstring>
 #include <optional>
@@ -36,7 +35,7 @@ ValueObjectDynamicValue::ValueObjectDynamicValue(
     ValueObject &parent, lldb::DynamicValueType use_dynamic)
     : ValueObject(parent), m_address(), m_dynamic_type_info(),
       m_use_dynamic(use_dynamic) {
-  SetName(parent.GetName());
+  SetName(parent.GetName().str());
 }
 
 CompilerType ValueObjectDynamicValue::GetCompilerTypeImpl() {
@@ -50,7 +49,7 @@ CompilerType ValueObjectDynamicValue::GetCompilerTypeImpl() {
   return m_parent->GetCompilerType();
 }
 
-ConstString ValueObjectDynamicValue::GetTypeName() {
+std::string ValueObjectDynamicValue::GetTypeName() {
   const bool success = UpdateValueIfNeeded(false);
   if (success) {
     if (m_dynamic_type_info.HasType())
@@ -69,7 +68,7 @@ TypeImpl ValueObjectDynamicValue::GetTypeImpl() {
   return m_parent->GetTypeImpl();
 }
 
-ConstString ValueObjectDynamicValue::GetQualifiedTypeName() {
+std::string ValueObjectDynamicValue::GetQualifiedTypeName() {
   const bool success = UpdateValueIfNeeded(false);
   if (success) {
     if (m_dynamic_type_info.HasType())
@@ -80,7 +79,7 @@ ConstString ValueObjectDynamicValue::GetQualifiedTypeName() {
   return m_parent->GetQualifiedTypeName();
 }
 
-ConstString ValueObjectDynamicValue::GetDisplayTypeName() {
+std::string ValueObjectDynamicValue::GetDisplayTypeName() {
   const bool success = UpdateValueIfNeeded(false);
   if (success) {
     if (m_dynamic_type_info.HasType()) {
@@ -162,21 +161,7 @@ bool ValueObjectDynamicValue::UpdateValue() {
   LanguageRuntime *runtime = nullptr;
   lldb::LanguageType known_type = m_parent->GetObjectRuntimeLanguage();
 
-#ifdef LLDB_ENABLE_SWIFT
-  // An Objective-C object inside a Swift frame.
-  if (known_type == eLanguageTypeObjC)
-    if ((exe_ctx.GetFramePtr() && exe_ctx.GetFramePtr()->GetLanguage().name ==
-                                      llvm::dwarf::DW_LNAME_Swift) ||
-        (exe_ctx.GetTargetPtr() && exe_ctx.GetTargetPtr()->IsSwiftREPL())) {
-      runtime = process->GetLanguageRuntime(lldb::eLanguageTypeSwift);
-      if (runtime)
-        found_dynamic_type = runtime->GetDynamicTypeAndAddress(
-            *m_parent, m_use_dynamic, class_type_or_name, dynamic_address,
-            value_type, local_buffer);
-    }
-#endif // LLDB_ENABLE_SWIFT
-  if (!found_dynamic_type &&
-      known_type != lldb::eLanguageTypeUnknown &&
+  if (known_type != lldb::eLanguageTypeUnknown &&
       known_type != lldb::eLanguageTypeC) {
     runtime = process->GetLanguageRuntime(known_type);
     if (auto *preferred_runtime =
@@ -194,7 +179,7 @@ bool ValueObjectDynamicValue::UpdateValue() {
       found_dynamic_type = runtime->GetDynamicTypeAndAddress(
           *m_parent, m_use_dynamic, class_type_or_name, dynamic_address,
           value_type, local_buffer);
-  } else if (!found_dynamic_type) {
+  } else {
     runtime = process->GetLanguageRuntime(lldb::eLanguageTypeC_plus_plus);
     if (runtime)
       found_dynamic_type = runtime->GetDynamicTypeAndAddress(
@@ -216,9 +201,8 @@ bool ValueObjectDynamicValue::UpdateValue() {
   m_update_point.SetUpdated();
 
   if (runtime && found_dynamic_type) {
-    if (log)
-      log->Printf("[%s %p] might have a dynamic type", GetName().GetCString(),
-                  (void *)this);
+    LLDB_LOG(log, "[{0} {1}] might have a dynamic type", GetName(),
+             (void *)this);
     if (class_type_or_name.HasType()) {
       // TypeSP are always generated from debug info
       const bool prefer_parent_type = false;
@@ -313,8 +297,8 @@ bool ValueObjectDynamicValue::UpdateValue() {
   m_value.SetValueType(value_type);
 
   if (has_changed_type && log)
-    LLDB_LOGF(log, "[%s %p] has a new dynamic type %s", GetName().GetCString(),
-              static_cast<void *>(this), GetTypeName().GetCString());
+    LLDB_LOG(log, "[{0} {1}] has a new dynamic type {2}", GetName(),
+             static_cast<void *>(this), GetTypeName());
 
   // m_address could be invalid but we could still have a local buffer
   // containing the dynamic value.

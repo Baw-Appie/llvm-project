@@ -108,12 +108,11 @@ std::optional<uint64_t> SwiftLanguageRuntime::GetMemberVariableOffsetRemoteAST(
   swift::remote::RemoteAddress optmeta;
   const swift::TypeKind type_kind = swift_type->getKind();
   switch (type_kind) {
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
+  case swift::TypeKind::Class: {
     LLDB_LOGF(GetLog(LLDBLog::Types),
               "[MemberVariableOffsetResolver] type is a class - trying to "
               "get metadata for valueobject %s",
-              (instance ? instance->GetName().AsCString("") : "<null>"));
+              (instance ? instance->GetName().str().c_str() : "<null>"));
     if (instance) {
       lldb::addr_t pointer = instance->GetPointerValue().address;
       if (!pointer || pointer == LLDB_INVALID_ADDRESS)
@@ -139,7 +138,7 @@ std::optional<uint64_t> SwiftLanguageRuntime::GetMemberVariableOffsetRemoteAST(
           LLDB_LOGF(
               GetLog(LLDBLog::Types),
               "[MemberVariableOffsetResolver] resolved non-class type = %s",
-              bound.GetTypeName().AsCString(""));
+              bound.GetTypeName().c_str());
 
           swift_type = scratch_ctx->GetCanonicalSwiftType(bound).getPointer();
           MemberID key{swift_type, ConstString(member_name).GetCString()};
@@ -156,7 +155,7 @@ std::optional<uint64_t> SwiftLanguageRuntime::GetMemberVariableOffsetRemoteAST(
   // is faster than RemoteMirrors, but can't do dynamic types (checked
   // inside RemoteAST) or incomplete types (checked here).
   bool safe_to_use_remote_ast = true;
-  if (swift::Decl *type_decl = swift_type->getNominalOrBoundGenericNominal())
+  if (swift::Decl *type_decl = swift_type->getNominalDecl())
     safe_to_use_remote_ast &= ASTVerifier::Verify(type_decl);
 
   // Use RemoteAST to determine the member offset.
@@ -210,7 +209,7 @@ ConstString SwiftLanguageRuntime::GetDynamicTypeName_ClassRemoteAST(
         /*skipArtificial=*/true);
     if (instance_type) {
       auto ref_type = ToCompilerType(instance_type.getValue());
-      ConstString name = ref_type.GetMangledTypeName();
+      ConstString name(ref_type.GetMangledTypeName());
       if (!name)
         LLDB_LOG(GetLog(LLDBLog::Types), "could not get type metadata:{0}\n",
                  instance_type.getFailure().render());
@@ -276,8 +275,8 @@ SwiftLanguageRuntime::BindGenericTypeParametersRemoteAST(
   auto sc = stack_frame.GetSymbolContext(lldb::eSymbolContextEverything);
   if (auto ts =
           base_type.GetTypeSystem().dyn_cast_or_null<TypeSystemSwiftTypeRef>())
-    return BindGenericTypeParameters(stack_frame, *ts,
-                                     base_type.GetMangledTypeName());
+    return BindGenericTypeParameters(
+        stack_frame, *ts, ConstString(base_type.GetMangledTypeName()));
 
   Status error;
   auto &target = GetProcess().GetTarget();
@@ -487,7 +486,7 @@ CompilerType SwiftLanguageRuntime::MetadataPromise::FulfillTypePromise(
                        result.getValue().getPointer()};
     if (log)
       log->Printf("[MetadataPromise] result is type %s",
-                  m_compiler_type->GetTypeName().AsCString(""));
+                  m_compiler_type->GetTypeName().c_str());
     return m_compiler_type.value();
   } else {
     const auto &failure = result.getFailure();
@@ -529,19 +528,19 @@ SwiftLanguageRuntime::GetMetadataPromise(const SymbolContext &sc,
 }
 
 SwiftLanguageRuntime::MetadataPromiseSP
-SwiftLanguageRuntime::GetPromiseForTypeNameAndFrame(const char *type_name,
+SwiftLanguageRuntime::GetPromiseForTypeNameAndFrame(llvm::StringRef type_name,
                                                     StackFrame *frame) {
-  if (!frame || !type_name || !type_name[0])
+  if (!frame || type_name.empty())
     return nullptr;
 
   StreamString type_metadata_ptr_var_name;
-  type_metadata_ptr_var_name.Printf("$%s", type_name);
+  type_metadata_ptr_var_name.Format("${0}", type_name);
   VariableList *var_list = frame->GetVariableList(false, false, nullptr);
   if (!var_list)
     return nullptr;
 
-  VariableSP var_sp(var_list->FindVariable(
-      ConstString(type_metadata_ptr_var_name.GetData())));
+  VariableSP var_sp(
+      var_list->FindVariable(type_metadata_ptr_var_name.GetString()));
   if (!var_sp)
     return nullptr;
 

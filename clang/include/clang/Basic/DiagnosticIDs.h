@@ -346,6 +346,9 @@ public:
   /// Given a diagnostic ID, return the previous stable IDs of the diagnostic.
   llvm::SmallVector<StringRef, 4> getLegacyStableIDs(unsigned DiagID) const;
 
+  /// Given a diagnostic ID, return whether it's excluded from -Weverything.
+  static bool isExcludedFromWeverything(unsigned DiagID);
+
   /// Return true if the unmapped diagnostic levelof the specified
   /// diagnostic ID is a Warning or Extension.
   ///
@@ -521,6 +524,12 @@ private:
   diag::Severity
   getDiagnosticSeverity(unsigned DiagID, SourceLocation Loc,
                         const DiagnosticsEngine &Diag) const LLVM_READONLY;
+
+  /// Given a collection of diagnostic IDs, get the 'highest' severity of them
+  /// at the provided location for this DiagnosticsEngine.
+  diag::Severity getDiagnosticListHighestSeverity(
+      llvm::ArrayRef<diag::kind> DiagIDs, SourceLocation Loc,
+      const DiagnosticsEngine &Diag) const LLVM_READONLY;
 
   Class getDiagClass(unsigned DiagID) const;
 

@@ -12,6 +12,9 @@
 
 #include "SwiftExpressionParser.h"
 
+#include "Plugins/ExpressionParser/Clang/InjectPointerSigningFixups.h"
+#include "Plugins/Language/Swift/SwiftExpressionOptions.h"
+
 #include "Plugins/Language/Swift/LogChannelSwift.h"
 #include "Plugins/TypeSystem/Swift/SwiftASTContext.h"
 #include "Plugins/TypeSystem/Swift/TypeSystemSwift.h"
@@ -51,6 +54,7 @@
 #include "llvm-c/Analysis.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/RewriteBuffer.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/IRBuilder.h"
@@ -68,21 +72,22 @@
 #include "clang/Basic/Module.h"
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTMangler.h"
 #include "swift/AST/DiagnosticConsumer.h"
 #include "swift/AST/DiagnosticEngine.h"
+#include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/GenericParamList.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/Import.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleLoader.h"
-#include "swift/AST/GenericParamList.h"
-#include "swift/AST/GenericEnvironment.h"
 #include "swift/Basic/OptimizationMode.h"
 #include "swift/Basic/PrimarySpecificPaths.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Demangling/Demangle.h"
+#include "swift/Demangling/Demangler.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Parse/PersistentParserState.h"
 #include "swift/SIL/SILDebuggerClient.h"
@@ -544,7 +549,7 @@ lldb::VariableSP SwiftExpressionParser::FindSelfVariable(Block *block) {
   if (!variable_list_sp)
     return {};
 
-  return variable_list_sp->FindVariable(ConstString("self"));
+  return variable_list_sp->FindVariable("self");
 }
 
 /// Adds the type aliases the type-checker needs to type-check the expression.
@@ -557,7 +562,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
                    SwiftASTContextForExpressions &swift_ast_context,
                    SwiftASTManipulator &manipulator,
                    lldb::DynamicValueType use_dynamic,
-                   lldb::BindGenericTypes bind_generic_types) {
+                   lldb::BindGenericTypes bind_generic_types, bool has_self) {
   // Alias builtin types, since we can't use them directly in source code.
   CompilerType builtin_ptr_t = swift_ast_context.GetBuiltinRawPointerType(
       swift_ast_context.GetManglingFlavor());
@@ -579,6 +584,12 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
 
   // If there is no self we don't need to add the "$__lldb_context" alias.
   if (!self_var_sp)
+    return llvm::Error::success();
+
+  // A frame's self that was not registered as a variable is one the outer
+  // layer could not use, and the expression is evaluated as a freestanding
+  // function instead.
+  if (!has_self)
     return llvm::Error::success();
 
   auto *swift_runtime =
@@ -666,9 +677,11 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
     LLDB_LOG(GetLog(LLDBLog::Types | LLDBLog::Expressions),
              "Couldn't get SwiftASTContext type for self type {0}.",
              imported_self_type.GetDisplayTypeName());
-    return llvm::createStringError(
-        "Unable to add the aliases the expression needs because the Swift "
-        "expression parser couldn't get the Swift type for self.");
+    return llvm::joinErrors(
+        llvm::createStringError(
+            "Unable to add the aliases the expression needs because the Swift "
+            "expression parser couldn't get the Swift type for self."),
+        swift_self_type.takeError());
   }
   if (!swift_self_type.get())
     return llvm::createStringError("null self type");
@@ -684,8 +697,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
   if (swift::WeakStorageType *weak_storage_type =
           swift_self_type.get()->getAs<swift::WeakStorageType>()) {
     swift::Type referent_type = weak_storage_type->getReferentType();
-    swift::BoundGenericEnumType *optional_type =
-        referent_type->getAs<swift::BoundGenericEnumType>();
+    swift::EnumType *optional_type = referent_type->getAs<swift::EnumType>();
 
     if (!optional_type || optional_type->getGenericArgs().empty())
       return llvm::createStringError(
@@ -695,8 +707,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
     swift::Type first_arg_type = optional_type->getGenericArgs()[0];
 
     // In Swift only class types can be weakly captured.
-    if (!first_arg_type->is<swift::ClassType>() &&
-        !first_arg_type->is<swift::BoundGenericClassType>())
+    if (!first_arg_type->is<swift::ClassType>())
       return llvm::createStringError(
           "Unable to add the aliases the expression needs because "
           "weakly captured type is not a class type.");
@@ -730,6 +741,15 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
   }
 
   return llvm::Error::success();
+}
+
+static bool HasGenericParameters(llvm::StringRef mangled_name) {
+  swift::Demangle::Demangler dem;
+  bool found = false;
+  SwiftLanguageRuntime::ForEachGenericParameter(
+      dem.demangleSymbol(mangled_name),
+      [&](unsigned, unsigned) { found = true; });
+  return found;
 }
 
 static void ResolveSpecialNames(
@@ -840,30 +860,8 @@ SwiftExpressionParser::GetASTContext(DiagnosticManager &diagnostic_manager) {
     m_swift_ast_ctx.GetLanguageOptions().EnableDollarIdentifiers = true;
     m_swift_ast_ctx.GetLanguageOptions().EnableAccessControl =
         (repl || playground);
-    LLDB_LOG(lldb_private::GetSwiftHealthLog(), "Language option EnableAccessControl = {0}",
-             m_swift_ast_ctx.GetLanguageOptions().EnableAccessControl);
-
     m_swift_ast_ctx.GetLanguageOptions().EnableTargetOSChecking = false;
-
-    auto should_disable_objc_runtime = [&]() {
-      if (playground)
-        return false;
-      lldb::StackFrameSP this_frame_sp(m_stack_frame_wp.lock());
-      if (!this_frame_sp)
-        return false;
-      lldb::ProcessSP process_sp(this_frame_sp->CalculateProcess());
-      if (!process_sp)
-        return false;
-      return !ObjCLanguageRuntime::Get(*process_sp);
-    };
-    if (should_disable_objc_runtime())
-      m_swift_ast_ctx.GetLanguageOptions().EnableObjCInterop = false;
-    LLDB_LOG(lldb_private::GetSwiftHealthLog(), "Language option EnableObjCInterop = {0}",
-             m_swift_ast_ctx.GetLanguageOptions().EnableObjCInterop);
-
     m_swift_ast_ctx.GetLanguageOptions().Playground = repl || playground;
-    LLDB_LOG(lldb_private::GetSwiftHealthLog(), "Language option Playground = {0}",
-             m_swift_ast_ctx.GetLanguageOptions().Playground);
 
     m_swift_ast_ctx.GetIRGenOptions().Playground = repl || playground;
 
@@ -872,9 +870,15 @@ SwiftExpressionParser::GetASTContext(DiagnosticManager &diagnostic_manager) {
     // might throw.
     if (repl || !playground)
       m_swift_ast_ctx.GetLanguageOptions().EnableThrowWithoutTry = true;
-    LLDB_LOG(lldb_private::GetSwiftHealthLog(), "Language option EnableThrowWithoutTry = {0}",
+    LLDB_LOG(lldb_private::GetSwiftHealthLog(),
+             "{0}: Language options: EnableAccessControl = {1}, "
+             "EnableObjCInterop = {2}, Playground = {3}, "
+             "EnableThrowWithoutTry = {4}",
+             m_swift_ast_ctx.GetDescription(),
+             m_swift_ast_ctx.GetLanguageOptions().EnableAccessControl,
+             m_swift_ast_ctx.GetLanguageOptions().EnableObjCInterop,
+             m_swift_ast_ctx.GetLanguageOptions().Playground,
              m_swift_ast_ctx.GetLanguageOptions().EnableThrowWithoutTry);
-
 
     m_swift_ast_ctx.GetIRGenOptions().OutputKind =
         swift::IRGenOutputKind::Module;
@@ -1002,8 +1006,8 @@ MaterializeVariable(SwiftASTManipulatorBase::VariableInfo &variable,
         return make_error<StringError>(inconvertibleErrorCode(),
                                        "transformed type is empty");
 
-      actual_type =
-          ToCompilerType(transformed_type->mapTypeOutOfEnvironment().getPointer());
+      swift::Type interface_type = transformed_type->mapTypeOutOfEnvironment();
+      actual_type = ToCompilerType(interface_type.getPointer());
       auto swift_ast_ctx =
           actual_type.GetTypeSystem().dyn_cast_or_null<SwiftASTContext>();
       if (!swift_ast_ctx)
@@ -1016,11 +1020,31 @@ MaterializeVariable(SwiftASTManipulatorBase::VariableInfo &variable,
       // Hoist the type into the scratch typesystem.
       if (lldb::StackFrameSP frame_sp = stack_frame_wp.lock())
         if (auto *runtime =
-                SwiftLanguageRuntime::Get(frame_sp->CalculateProcess()))
-          if (auto rt = runtime->GetRuntimeType(actual_type,
-                                                ExecutionContext(frame_sp)))
+                SwiftLanguageRuntime::Get(frame_sp->CalculateProcess())) {
+          if (interface_type->hasTypeParameter()) {
+            auto bound_type_or_err =
+                runtime->BindGenericTypeParameters(*frame_sp, actual_type);
+            // Binding succeeds even if parameters without metadata remain.
+            if (!bound_type_or_err || !bound_type_or_err->IsValid() ||
+                HasGenericParameters(
+                    bound_type_or_err->GetMangledTypeName().GetStringRef())) {
+              std::string reason =
+                  bound_type_or_err
+                      ? "type metadata is missing"
+                      : llvm::toString(bound_type_or_err.takeError());
+              std::string message =
+                  "could not bind the generic parameters of the result type " +
+                  actual_type.GetDisplayTypeName().GetString() + ": " + reason;
+              diagnostic_manager.PutString(eSeverityError, message);
+              return llvm::createStringError(message);
+            }
+            actual_type = *bound_type_or_err;
+          } else if (auto rt = runtime->GetRuntimeType(
+                         actual_type, ExecutionContext(frame_sp))) {
             if (rt->IsValid())
               actual_type = *rt;
+          }
+        }
 
       offset = materializer.AddResultVariable(
           actual_type, false, true,
@@ -1101,7 +1125,7 @@ MaterializeVariable(SwiftASTManipulatorBase::VariableInfo &variable,
         log,
         "Added persistent variable %s with flags 0x%llx to "
         "struct at offset %llu",
-        variable_metadata->m_persistent_variable_sp->GetName().AsCString(""),
+        variable_metadata->m_persistent_variable_sp->GetName().str().c_str(),
         (unsigned long long)
             variable_metadata->m_persistent_variable_sp->m_flags,
         (unsigned long long)offset);
@@ -1196,18 +1220,16 @@ AddArchetypeTypeAliases(std::unique_ptr<SwiftASTManipulator> &code_manipulator,
   };
 
   // Collect the metadata pointers that should be typealiased.
-  llvm::SmallDenseMap<llvm::StringRef, MetadataPointerInfo>
-      visible_metadata_pointers;
+  llvm::StringMap<MetadataPointerInfo> visible_metadata_pointers;
   for (auto &variable : code_manipulator->GetVariableInfo()) {
     if (!variable.IsMetadataPointer())
       continue;
 
-    llvm::StringRef type_name;
+    std::string type_name;
     if (auto *variable_metadata =
             llvm::dyn_cast<SwiftASTManipulatorBase::VariableMetadataVariable>(
                 variable.GetMetadata())) {
-      type_name =
-          variable_metadata->m_variable_sp->GetType()->GetName().GetStringRef();
+      type_name = variable_metadata->m_variable_sp->GetType()->GetName();
     }
 
     if (type_name.empty())
@@ -1221,7 +1243,7 @@ AddArchetypeTypeAliases(std::unique_ptr<SwiftASTManipulator> &code_manipulator,
 
     auto it = visible_metadata_pointers.find(type_name);
     if (it != visible_metadata_pointers.end()) {
-      auto &info = it->getSecond();
+      auto &info = it->second;
       // The current metadata pointer shadows the one we registered, replace it.
       if (info.depth < depth) {
         info.depth = depth;
@@ -1235,8 +1257,8 @@ AddArchetypeTypeAliases(std::unique_ptr<SwiftASTManipulator> &code_manipulator,
 
   // Create a typealias from name -> type for each visible metadata pointer.
   for (auto &pair : visible_metadata_pointers) {
-    llvm::StringRef &type_name = pair.getFirst();
-    MetadataPointerInfo &info = pair.getSecond();
+    llvm::StringRef type_name = pair.first();
+    MetadataPointerInfo &info = pair.second;
 
     auto flavor = SwiftLanguageRuntime::GetManglingFlavor(type_name);
     auto dependent_type = typeref_typesystem->CreateGenericTypeParamType(
@@ -1422,6 +1444,13 @@ SwiftExpressionParser::ParseAndImport(
 
   lang_opts.UseDarwinPreStableABIBit = should_use_prestable_abi();
 
+  // The language options above can differ between expressions evaluated in
+  // the same ASTContext. Now that they are final for this expression, discard
+  // the build configuration derived from them so '#if' conditions and macro
+  // expansions see the options of this expression.
+  if (ThreadSafeASTContext ast_context = m_swift_ast_ctx.GetASTContext())
+    ast_context->invalidateStaticBuildConfiguration();
+
   LLDBNameLookup *external_lookup;
   if (m_options.GetPlaygroundTransformEnabled() || m_options.GetREPLEnabled()) {
     external_lookup = new LLDBREPLNameLookup(*source_file, variable_map, m_sc,
@@ -1451,11 +1480,16 @@ SwiftExpressionParser::ParseAndImport(
     return expr_diagnostics.GetAsExpressionError(lldb::eExpressionParseError);
   }
 
+  // A stdlib that failed to load earlier produces no diagnostics here, but
+  // type checking can't proceed without it.
+  if (llvm::Error error = m_swift_ast_ctx.CheckStdlib())
+    return make_error<ModuleImportError>(llvm::toString(std::move(error)));
+
   std::unique_ptr<SwiftASTManipulator> code_manipulator;
   if (repl || !playground) {
     code_manipulator = std::make_unique<SwiftASTManipulator>(
         m_swift_ast_ctx, *source_file, m_sc, repl,
-        m_options.GetSwiftBindGenericTypes());
+        SwiftExpressionOptions::GetBindGenericTypes(m_options));
 
     if (!playground) {
       code_manipulator->RewriteResult();
@@ -1477,9 +1511,15 @@ SwiftExpressionParser::ParseAndImport(
 
     if (!m_options.GetUseContextFreeSwiftPrintObject()) {
       if (local_context_is_swift) {
+        bool has_self =
+            llvm::any_of(m_local_variables,
+                         [](const SwiftASTManipulator::VariableInfo &variable) {
+                           return variable.IsSelf();
+                         });
         llvm::Error error = AddRequiredAliases(
             m_sc.block, *stack_frame_sp, m_swift_ast_ctx, *code_manipulator,
-            m_options.GetUseDynamic(), m_options.GetSwiftBindGenericTypes());
+            m_options.GetUseDynamic(),
+            SwiftExpressionOptions::GetBindGenericTypes(m_options), has_self);
         if (error)
           return error;
       }
@@ -1772,7 +1812,7 @@ SwiftExpressionParser::Parse(DiagnosticManager &diagnostic_manager,
   // The result in case parsing the expression fails. If the option is auto
   // expression evaluation should retry by binding the generic types.
   auto parse_result_failure =
-      m_options.GetSwiftBindGenericTypes() == lldb::eBindAuto
+      SwiftExpressionOptions::GetBindGenericTypes(m_options) == lldb::eBindAuto
           ? ParseResult::retry_bind_generic_params
           : ParseResult::unrecoverable_error;
   // Helper function to diagnose errors in m_swift_scratch_context.
@@ -1968,8 +2008,8 @@ SwiftExpressionParser::Parse(DiagnosticManager &diagnostic_manager,
       lldb::ExpressionVariableSP persistent_variable =
           persistent_state->AddNewlyConstructedVariable(
               new SwiftExpressionVariable(
-                  m_sc.target_sp.get(),
-                  ConstString(variable_info.GetName().str()), imported_type,
+                  m_sc.target_sp.get(), variable_info.GetName().str().str(),
+                  imported_type,
                   m_sc.target_sp->GetArchitecture().GetByteOrder(),
                   m_sc.target_sp->GetArchitecture().GetAddressByteSize()));
       // Detect global resilient variables in a fixed value buffer.
@@ -2202,7 +2242,7 @@ SwiftExpressionParser::Parse(DiagnosticManager &diagnostic_manager,
 
   if (ThreadSafeASTContext ast_ctx = m_swift_ast_ctx.GetASTContext()) {
     if (!SwiftASTManipulator::ShouldBindGenericTypes(
-            m_options.GetSwiftBindGenericTypes()) &&
+            SwiftExpressionOptions::GetBindGenericTypes(m_options)) &&
         !RedirectCallFromSinkToTrampolineFunction(
             *m_module.get(), *parsed_expr->code_manipulator.get(), **ast_ctx)) {
       diagnostic_manager.Printf(
@@ -2361,6 +2401,25 @@ Status SwiftExpressionParser::DoPrepareForExecution(
   m_execution_unit_sp.reset(
       new IRExecutionUnit(m_llvm_context, m_module, function_name,
                           exe_ctx.GetTargetSP(), sc, features));
+  m_execution_unit_sp->SetIsEmbeddedSwift(
+      m_swift_ast_ctx.GetASTContext()->LangOpts.hasFeature(
+          swift::Feature::Embedded));
+
+  // Make a pass over the IR to change any pointer-authentication relocations
+  // to regular relocations and add a static initializer function to the module
+  llvm::Module &module = *m_execution_unit_sp->GetModule();
+  if (auto Err = InjectPointerSigningFixupCode(module, execution_policy))
+    return Status::FromError(std::move(Err));
+
+  std::string msg;
+  llvm::raw_string_ostream os(msg);
+  if (llvm::verifyModule(module, &os)) {
+    LLDB_LOG(
+        log,
+        "Invalid IR after SwiftExpressionParser::DoPrepareForExecution: {0}",
+        msg);
+    return Status::FromErrorString("The expression could not be compiled");
+  }
 
   // TODO: figure out some way to work ClangExpressionDeclMap into
   //       this or do the equivalent for Swift.

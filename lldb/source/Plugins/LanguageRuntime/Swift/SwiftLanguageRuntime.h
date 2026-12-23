@@ -124,6 +124,9 @@ public:
   static llvm::Expected<lldb::offset_t>
   FindAsyncTaskNameOffset(Process &process);
 
+  /// Returns the size of an `AsyncTask` in the target's concurrency runtime.
+  static llvm::Expected<lldb::offset_t> FindAsyncTaskSize(Process &process);
+
   /// Inclusive range of `_swift_concurrency_debug_internal_layout_version`
   /// values that LLDB knows how to decode.
   ///
@@ -148,7 +151,8 @@ public:
     global = 2,
     pthread_reserved_key = 3,
     pthread_allocated_key = 4,
-    last = 5,
+    global_tls_array = 5,
+    last = 6,
   };
   struct ConcurrencyInfo {
     std::optional<uint32_t> version;
@@ -249,6 +253,11 @@ public:
 
   /// Return the async context address using the target's specific register.
   static lldb::addr_t GetAsyncContext(RegisterContext *regctx);
+
+  /// If at least one of the stack IDs (lhs, rhs) is a heap CFA, perform the
+  /// swift-specific async frame comparison. Otherwise, returns NoOpinion.
+  static CFAComparison CompareHeapCFAs(const StackID &lhs, const StackID &rhs,
+                                       Process &process);
 
   static bool
   IsSwiftAsyncAwaitResumePartialFunctionSymbol(llvm::StringRef name);
@@ -388,9 +397,10 @@ public:
                                                      bool catch_bp,
                                                      bool throw_bp) override;
   bool CouldHaveDynamicValue(ValueObject &in_value) override;
+  bool IsPreferredLanguageRuntimeFor(ValueObject &in_value) override;
   llvm::Error GetObjectDescription(Stream &str, ValueObject &object) override;
   CompilerType GetConcreteType(ExecutionContextScope *exe_scope,
-                               ConstString abstract_type_name) override;
+                               llvm::StringRef abstract_type_name) override;
   CompilerType GetBaseClass(CompilerType class_ty);
 
   CompilerType GetTypeFromMetadata(TypeSystemSwift &tss, Address address);
@@ -468,7 +478,9 @@ public:
   llvm::Expected<CompilerType>
   BindGenericTypeParameters(StackFrame &stack_frame, CompilerType base_type);
 
-  bool IsStoredInlineInBuffer(CompilerType type) override;
+  /// \return whether the dynamic value stored in a Swift fixed buffer
+  /// fits into that buffer or is indirect and allocated on the heap.
+  bool IsStoredInlineInBuffer(CompilerType type);
 
   /// Check if this type alias is listed in any witness tables and resolve it.
   llvm::Expected<CompilerType> ResolveTypeAlias(CompilerType alias);
@@ -521,18 +533,14 @@ public:
   /// \returns {true, {num_idexes}} on success.
   std::pair<LookupResult, std::optional<size_t>> GetIndexOfChildMemberWithName(
       CompilerType type, llvm::StringRef name, ExecutionContext *exe_ctx,
-      bool omit_empty_base_classes, bool include_clang_types,
-      std::vector<uint32_t> &child_indexes);
+      bool omit_empty_base_classes, std::vector<uint32_t> &child_indexes);
 
   /// Ask Remote Mirrors about a child of a composite type.
-  llvm::Expected<CompilerType> GetChildCompilerTypeAtIndex(
-      CompilerType type, size_t idx, bool transparent_pointers,
-      bool omit_empty_base_classes, bool ignore_array_bounds,
-      std::string &child_name, uint32_t &child_byte_size,
-      int32_t &child_byte_offset, uint32_t &child_bitfield_bit_size,
-      uint32_t &child_bitfield_bit_offset, bool &child_is_base_class,
-      bool &child_is_deref_of_parent, ValueObject *valobj,
-      uint64_t &language_flags);
+  llvm::Expected<ChildTypeInfo> GetChildAtIndex(CompilerType type, size_t idx,
+                                                bool transparent_pointers,
+                                                bool omit_empty_base_classes,
+                                                bool ignore_array_bounds,
+                                                ValueObject *valobj);
 
   /// Ask Remote Mirrors about the fields of a composite type.
   llvm::Expected<unsigned> GetNumFields(CompilerType type,
@@ -575,10 +583,19 @@ public:
   bool IsTaggedPointer(lldb::addr_t addr, CompilerType type);
   /// \return true if this is an Objective-C object.
   bool IsObjCInstance(ValueObject &instance);
-  std::pair<lldb::addr_t, bool> FixupPointerValue(lldb::addr_t addr,
-                                                  CompilerType type) override;
+  /// Returns \p addr without its spare bits, and whether the result needs to
+  /// be dereferenced to get at the instance.
+  std::pair<lldb::addr_t, bool> StripPointerValue(lldb::addr_t addr,
+                                                  CompilerType type);
+  llvm::Expected<lldb::addr_t> FixupPointerValue(lldb::addr_t pointer,
+                                                 CompilerType type) override;
   lldb::addr_t FixupAddress(lldb::addr_t addr, CompilerType type,
                             Status &error) override;
+  llvm::Error FixupVariableLocation(Variable &variable, Value &value) override;
+
+  std::optional<Value>
+  EvaluateEntryValue(StackFrame &frame, llvm::ArrayRef<uint8_t> entry_value,
+                     llvm::ArrayRef<uint8_t> &following) override;
 
   lldb::ThreadPlanSP GetStepThroughTrampolinePlan(Thread &thread,
                                                   bool stop_others) override;
@@ -605,7 +622,8 @@ public:
                                                          bool persistent);
 
   std::optional<Value>
-  GetErrorReturnLocationAfterReturn(lldb::StackFrameSP frame_sp);
+  GetErrorReturnLocationAfterReturn(lldb::StackFrameSP frame_sp,
+                                    Function *returned_from = nullptr);
 
   std::optional<Value>
   GetErrorReturnLocationBeforeReturn(lldb::StackFrameSP frame_sp,
@@ -618,6 +636,11 @@ public:
   // this ValueObject represents something that validly conforms
   // to the magic ErrorType protocol.
   bool IsValidErrorValue(ValueObject &in_value);
+
+  /// Top-level code reports an error that nothing caught to
+  /// swift_errorInMain, which would otherwise end the process.
+  lldb::BreakpointSP CreateErrorBackstopBreakpoint() override;
+  lldb::ValueObjectSP GetErrorValueAtBackstop(StackFrame &frame) override;
   /// \}
 
   static const char *GetErrorBackstopName();
@@ -628,7 +651,7 @@ public:
   static bool IsSwiftClassName(const char *name);
   /// Determines wether \c variable is the "self" object.
   static bool IsSelf(Variable &variable);
-  bool IsAllowedRuntimeValue(ConstString name) override;
+  bool IsAllowedRuntimeValue(llvm::StringRef name) override;
 
   lldb::SyntheticChildrenSP
   GetBridgedSyntheticChildProvider(ValueObject &valobj);
@@ -652,6 +675,11 @@ protected:
   void RegisterAnonymousClangType(const char *key, CompilerType clang_type);
   /// Look up an anonymous Clang type with a name key into a side table.
   CompilerType LookupAnonymousClangType(const char *key);
+  /// Return the Clang type that the Swift type \p type was imported from,
+  /// including an anonymous Clang type registered in the side table, with
+  /// typedefs resolved. Otherwise return an invalid type.
+  CompilerType GetOriginalClangType(CompilerType type,
+                                    TypeSystemSwiftTypeRef &ts);
 
   std::optional<const swift::reflection::TypeInfo *>
   lookupClangTypeInfo(CompilerType clang_type);
@@ -661,6 +689,11 @@ protected:
                        std::optional<uint64_t> byte_size,
                        std::optional<size_t> bit_align,
                        llvm::ArrayRef<swift::reflection::FieldInfo> fields);
+
+  /// Return the TypeInfo for \p byte_size bytes of storage without spare bits
+  /// or extra inhabitants.
+  const swift::reflection::TypeInfo *
+  getOpaqueStorageTypeInfo(uint64_t byte_size);
 
   /// Use the reflection context to build a TypeRef object.
   llvm::Expected<const swift::reflection::TypeRef &>
@@ -719,6 +752,8 @@ protected:
                                       Address &address,
                                       Value::ValueType &value_type,
                                       llvm::ArrayRef<uint8_t> &local_buffer);
+  /// Whether \p in_value is a Builtin.BridgeObject whose tag bit is set.
+  bool IsTaggedBridgeObject(ValueObject &in_value, CompilerType type);
 #ifndef NDEBUG
   ConstString GetDynamicTypeName_ClassRemoteAST(ValueObject &in_value,
                                                 lldb::addr_t instance_ptr);
@@ -829,6 +864,8 @@ protected:
                        lldb_private::RegisterContext *regctx,
                        bool &behaves_like_zeroth_frame) override;
 
+  CFAComparison CompareCFAs(const StackID &lhs, const StackID &rhs) override;
+
   bool GetTargetOfPartialApply(SymbolContext &curr_sc, ConstString &apply_name,
                                SymbolContext &sc);
   AppleObjCRuntimeV2 *GetObjCRuntime() const;
@@ -870,7 +907,7 @@ protected:
   MetadataPromiseSP GetMetadataPromise(const SymbolContext &sc,
                                        lldb::addr_t addr,
                                        ValueObject &for_object);
-  MetadataPromiseSP GetPromiseForTypeNameAndFrame(const char *type_name,
+  MetadataPromiseSP GetPromiseForTypeNameAndFrame(llvm::StringRef type_name,
                                                   StackFrame *frame);
 
   std::optional<lldb::addr_t>
@@ -965,6 +1002,10 @@ private:
   // ModulesDidLoad() callback appends to m_modules_to_add.
   void ProcessModulesToAdd();
 
+  /// Remember \p modules so they are added to the reflection context the next
+  /// time it is needed. Modules already deferred are not added twice.
+  void DeferModules(const ModuleList &modules);
+
   /// Lazily initialize and return \p m_SwiftNativeNSErrorISA.
   std::optional<lldb::addr_t> GetSwiftNativeNSErrorISA();
 
@@ -996,8 +1037,12 @@ private:
   SwiftMetadataCache m_swift_metadata_cache;
 
   /// Record modules added through ModulesDidLoad, which are to be
-  /// added to the reflection context once it's being initialized.
-  ModuleList m_modules_to_add;
+  /// added to the reflection context once it's being initialized. The
+  /// references are weak: a module the target has since dropped must not be
+  /// kept alive here, because a live Module keeps its object file mapped,
+  /// which on Windows locks the file on disk.
+  std::mutex m_modules_to_add_mutex;
+  std::vector<lldb::ModuleWP> m_modules_to_add;
 
   /// Increased every time SymbolsDidLoad is called.
   unsigned m_generation = 0;
@@ -1020,14 +1065,18 @@ private:
       lldb::ModuleSP module,
       llvm::SmallVector<llvm::StringRef, 1> likely_module_names);
 
-  /// Cache for the debug-info-originating type infos.
+  /// Cache for the debug-info-originating type infos. Pointers to the
+  /// TypeInfos escape into other TypeInfos and into the reflection
+  /// context's caches, so they must not move when the maps grow.
   /// \{
   llvm::DenseMap<lldb::opaque_compiler_type_t,
-                 swift::reflection::BuiltinTypeInfo>
+                 std::unique_ptr<swift::reflection::BuiltinTypeInfo>>
       m_clang_builtin_type_info;
   llvm::DenseMap<lldb::opaque_compiler_type_t,
-                 swift::reflection::RecordTypeInfo>
+                 std::unique_ptr<swift::reflection::RecordTypeInfo>>
       m_clang_record_type_info;
+  llvm::DenseMap<uint64_t, std::unique_ptr<swift::reflection::BuiltinTypeInfo>>
+      m_opaque_storage_type_info;
   llvm::DenseSet<lldb::opaque_compiler_type_t> m_clang_type_info_negative_cache;
   llvm::DenseMap<const char *, CompilerType> m_anonymous_clang_types;
   unsigned m_num_anonymous_clang_types = 0;
@@ -1036,6 +1085,14 @@ private:
 
   /// Swift native NSError isa.
   std::optional<lldb::addr_t> m_SwiftNativeNSErrorISA;
+
+  /// Cached values of the concurrency runtime's debug variables.
+  /// \{
+  std::mutex m_concurrency_debug_values_mutex;
+  std::optional<lldb::offset_t> m_async_task_size;
+  std::optional<lldb::offset_t> m_async_task_name_offset;
+  std::optional<uint32_t> m_concurrency_debug_version;
+  /// \}
 
   static std::pair<std::string, std::optional<DemangledNameInfo>>
   DemangleSymbolAsString(llvm::StringRef symbol, DemangleMode mode,
@@ -1078,7 +1135,7 @@ struct TaskFinder {
 /// Returns a TaskFinder for `info`. The pointer is guaranteed to be non-null,
 /// but may be a NoTaskFinder if the storage kind is unsupported or absent.
 std::unique_ptr<TaskFinder>
-GetTaskFinder(const SwiftLanguageRuntime::ConcurrencyInfo &);
+GetTaskFinder(Process &process, const SwiftLanguageRuntime::ConcurrencyInfo &);
 
 /// Inspects the concurrency library in the process, if any, to construct a
 /// TaskFinder. The pointer is guaranteed to be non-null, but the returned
@@ -1101,9 +1158,6 @@ struct JobFlags {
   bool hasInitialTaskName() const { return hasFlag(Task_HasInitialTaskName); }
 };
 
-/// The offset of ChildFragment, which is the first fragment of an AsyncTask.
-inline constexpr size_t AsyncTaskSize = sizeof(::swift::AsyncTask);
-
 /// Size of `AsyncTask::NameFragment` = `const char *Name` + `size_t Length`,
 /// i.e. two pointer-sized words. Tail-allocated immediately after the
 /// AsyncTask iff `JobFlags::hasInitialTaskName()` is set.
@@ -1125,7 +1179,8 @@ llvm::Expected<lldb::offset_t> GetChildFragmentOffset(Process &process,
 ///
 /// `flags` must come from the same task whose offset is being computed —
 /// they encode which fragments are available, which impacts the offset.
-lldb::offset_t GetChildFragmentOffset(Process &process, JobFlags flags);
+llvm::Expected<lldb::offset_t> GetChildFragmentOffset(Process &process,
+                                                      JobFlags flags);
 
 /// Get the name of a task.
 /// Names are immutable and specified with `Task(name:)` during initialization.

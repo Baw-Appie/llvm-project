@@ -16,6 +16,7 @@
 #include "lldb/Symbol/Type.h"
 #include "lldb/Symbol/VariableList.h"
 #include "lldb/Target/ABI.h"
+#include "lldb/Target/LanguageRuntime.h"
 #include "lldb/Target/Process.h"
 #include "lldb/Target/RegisterContext.h"
 #include "lldb/Target/StopInfo.h"
@@ -79,12 +80,11 @@ ThreadPlanStepOut::ThreadPlanStepOut(
       m_swift_error_return(),
       m_swift_error_check_after_return(false),
       m_stop_others(stop_others), m_immediate_step_from_function(nullptr),
-      m_is_swift_error_value(false),
       m_calculate_return_value(gather_return_value) {
   SetFlagsToDefault();
   SetupAvoidNoDebug(step_out_avoids_code_without_debug_info);
 
-  m_step_from_insn = thread.GetRegisterContext()->GetPC(0);
+  m_step_from_insn = thread.GetRegisterContext()->GetPCProcessAddress(0);
 
   StackFrameSP return_frame_sp =
       ComputeTargetFrame(thread, frame_idx, m_stepped_past_frames);
@@ -106,7 +106,7 @@ ThreadPlanStepOut::ThreadPlanStepOut(Thread &thread, bool stop_others,
       m_immediate_step_from_function(nullptr),
       m_calculate_return_value(gather_return_value) {
   SetFlagsToDefault();
-  m_step_from_insn = thread.GetRegisterContext()->GetPC(0);
+  m_step_from_insn = thread.GetRegisterContext()->GetPCProcessAddress(0);
 
   StackFrameSP return_frame_sp = thread.GetStackFrameAtIndex(frame_idx + 1);
   StackFrameSP immediate_return_from_sp =
@@ -168,22 +168,23 @@ void ThreadPlanStepOut::SetupReturnAddress(
         }
       }
     }
-    m_return_addr = return_address.GetLoadAddress(&m_process.GetTarget());
+    m_return_addr = return_address.GetProcessAddress(&m_process.GetTarget());
 
-    if (m_return_addr == LLDB_INVALID_ADDRESS)
+    if (m_return_addr.GetValue() == LLDB_INVALID_ADDRESS)
       return;
 
     // Perform some additional validation on the return address.
     uint32_t permissions = 0;
     Log *log = GetLog(LLDBLog::Step);
     if (!m_process.GetLoadAddressPermissions(m_return_addr, permissions)) {
-      LLDB_LOGF(log, "ThreadPlanStepOut(%p): Return address (0x%" PRIx64
-                ") permissions not found.", static_cast<void *>(this),
-                m_return_addr);
+      LLDB_LOG(log,
+               "ThreadPlanStepOut({0}): Return address ({1}) permissions not "
+               "found.",
+               static_cast<void *>(this), m_return_addr);
     } else if (!(permissions & ePermissionsExecutable)) {
       m_constructor_errors.Printf("Return address (0x%" PRIx64
                                   ") did not point to executable memory.",
-                                  m_return_addr);
+                                  m_return_addr.GetValue());
       LLDB_LOGF(log, "ThreadPlanStepOut(%p): %s", static_cast<void *>(this),
                 m_constructor_errors.GetData());
       return;
@@ -232,6 +233,15 @@ void ThreadPlanStepOut::SetupReturnAddress(
     }
 #endif // LLDB_ENABLE_SWIFT
   }
+
+  // Record where the language runtime will find an error thrown by the
+  // function. The runtime has to look at the function before it returns, so
+  // this only works when stepping out of frame 0.
+  if (frame_idx != 0)
+    return;
+
+  m_thrown_error_location =
+      LanguageRuntime::ThrownErrorLocation(GetThread().GetStackFrameAtIndex(0));
 }
 
 void ThreadPlanStepOut::SetupAvoidNoDebug(
@@ -283,7 +293,7 @@ void ThreadPlanStepOut::GetDescription(Stream *s,
         tmp_address.Dump(s, &m_process, Address::DumpStyleResolvedDescription,
                          Address::DumpStyleLoadAddress);
       } else {
-        s->Printf("address 0x%" PRIx64 "", (uint64_t)m_step_from_insn);
+        s->Printf("address 0x%" PRIx64 "", m_step_from_insn.GetValue());
       }
 
       // FIXME: find some useful way to present the m_return_id, since there may
@@ -295,7 +305,7 @@ void ThreadPlanStepOut::GetDescription(Stream *s,
         tmp_address.Dump(s, &m_process, Address::DumpStyleResolvedDescription,
                          Address::DumpStyleLoadAddress);
       } else {
-        s->Printf("address 0x%" PRIx64 "", (uint64_t)m_return_addr);
+        s->Printf("address 0x%" PRIx64 "", m_return_addr.GetValue());
       }
 
       if (level == eDescriptionLevelVerbose)
@@ -414,14 +424,12 @@ bool ThreadPlanStepOut::ShouldStop(Event *event_ptr) {
   bool done = false;
   if (m_step_out_to_inline_plan_sp) {
     if (m_step_out_to_inline_plan_sp->MischiefManaged()) {
+      m_step_out_to_inline_plan_sp.reset();
       // Now step through the inlined stack we are in:
-      if (QueueInlinedStepPlan(true)) {
-        // If we can't queue a plan to do this, then just call ourselves done.
-        m_step_out_to_inline_plan_sp.reset();
-        SetPlanComplete(false);
-        return true;
-      } else
-        done = true;
+      if (QueueInlinedStepPlan(true))
+        return false;
+      // If we can't queue a plan to do this, then just call ourselves done.
+      done = true;
     } else
       return m_step_out_to_inline_plan_sp->ShouldStop(event_ptr);
   } else if (m_step_through_inline_plan_sp) {
@@ -453,6 +461,15 @@ bool ThreadPlanStepOut::ShouldStop(Event *event_ptr) {
     if (InvokeShouldStopHereCallback(eFrameCompareOlder, m_status)) {
       SetPlanComplete();
     } else {
+      // Delete our original step out to breakpoint here, since it
+      // has served its purpose, and will just cause unnecessary stops if the
+      // function this step was returning immediately to gets called on the way
+      // out of any of the functions as lldb steps out further past.
+      if (m_return_bp_id != LLDB_INVALID_BREAK_ID) {
+        GetTarget().RemoveBreakpointByID(m_return_bp_id);
+        m_return_bp_id = LLDB_INVALID_BREAK_ID;
+      }
+
       m_step_out_further_plan_sp =
           QueueStepOutFromHerePlan(m_flags, eFrameCompareOlder, m_status);
       if (!m_step_out_further_plan_sp) {
@@ -595,11 +612,12 @@ bool ThreadPlanStepOut::QueueInlinedStepPlan(bool queue_now) {
 }
 
 void ThreadPlanStepOut::CalculateReturnValue() {
+  if (!std::holds_alternative<std::monostate>(m_return_value))
+    return;
+
   if (!m_calculate_return_value)
     return;
 
-  if (m_return_valobj_sp)
-    return;
   // First check if we have an error return address, and if that pointer
   // contains a valid error return, grab it.
 #ifdef LLDB_ENABLE_SWIFT
@@ -615,22 +633,29 @@ void ThreadPlanStepOut::CalculateReturnValue() {
       if (!frame_sp)
           return;
 
-      m_swift_error_return =
-            swift_runtime->GetErrorReturnLocationAfterReturn(frame_sp);
+      m_swift_error_return = swift_runtime->GetErrorReturnLocationAfterReturn(
+          frame_sp, m_immediate_step_from_function);
     }
     if (m_swift_error_return) {
       ConstString name("swift_thrown_error");
 
-      m_return_valobj_sp = swift_runtime->CalculateErrorValueObjectFromValue(
-          m_swift_error_return.value(), name, true);
       // Even if we couldn't figure out what the error return was, we
       // were told there was an error, so don't show the user a false return value
       // instead.
-      m_is_swift_error_value = true;
+      m_return_value =
+          ThrownError{swift_runtime->CalculateErrorValueObjectFromValue(
+              m_swift_error_return.value(), name, true)};
       return;
     }
   }
 #endif // LLDB_ENABLE_SWIFT
+
+  if (std::optional<ValueObjectSP> error_sp =
+          m_thrown_error_location.GetThrownError(
+              GetThread().GetStackFrameAtIndex(0))) {
+    m_return_value = ThrownError{*error_sp};
+    return;
+  }
 
   // We don't have a swift error, so let's compute the actual return:
   if (m_immediate_step_from_function != nullptr) {
@@ -638,10 +663,20 @@ void ThreadPlanStepOut::CalculateReturnValue() {
         m_immediate_step_from_function->GetCompilerType()
             .GetFunctionReturnType();
     if (return_compiler_type) {
+      // Computing a type's size may require a type from the language runtime.
+      if (LanguageRuntime *runtime = m_process.GetLanguageRuntime(
+              return_compiler_type.GetMinimumLanguage())) {
+        std::optional<CompilerType> runtime_type = runtime->GetRuntimeType(
+            return_compiler_type,
+            ExecutionContextRef(&GetThread(), /*adopt_selected=*/false));
+        if (runtime_type && *runtime_type)
+          return_compiler_type = *runtime_type;
+      }
       lldb::ABISP abi_sp = m_process.GetABI();
       if (abi_sp)
-        m_return_valobj_sp =
-            abi_sp->GetReturnValueObject(GetThread(), return_compiler_type);
+        if (ValueObjectSP valobj_sp =
+                abi_sp->GetReturnValueObject(GetThread(), return_compiler_type))
+          m_return_value = ReturnedValue{valobj_sp};
     }
   }
 }

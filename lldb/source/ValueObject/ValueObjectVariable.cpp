@@ -14,6 +14,7 @@
 #include "lldb/Core/Module.h"
 #include "lldb/Core/Value.h"
 #include "lldb/Expression/DWARFExpressionList.h"
+#include "lldb/Symbol/CompileUnit.h"
 #include "lldb/Symbol/Function.h"
 #include "lldb/Symbol/ObjectFile.h"
 #include "lldb/Symbol/SymbolContext.h"
@@ -31,13 +32,9 @@
 #include "lldb/Utility/Status.h"
 #include "lldb/lldb-private-enumerations.h"
 #include "lldb/lldb-types.h"
-#include "llvm/Support/Error.h"
-
-#if defined(LLDB_ENABLE_SWIFT)
-#include "Plugins/TypeSystem/Swift/TypeSystemSwift.h"
-#endif
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
 
 #include <cassert>
 #include <memory>
@@ -67,26 +64,53 @@ ValueObjectVariable::ValueObjectVariable(ExecutionContextScope *exe_scope,
     : ValueObject(exe_scope, manager), m_variable_sp(var_sp) {
   // Do not attempt to construct one of these objects with no variable!
   assert(m_variable_sp.get() != nullptr);
-  m_name = var_sp->GetName();
+  m_name = var_sp->GetName().str();
 }
 
 ValueObjectVariable::~ValueObjectVariable() = default;
+
+/// Picks a type system the way the expression evaluator picks a language:
+/// target.language, then the compile unit's language, then LLDB's default.
+static lldb::TypeSystemSP GetFallbackTypeSystem(Variable &variable,
+                                                lldb::TargetSP target_sp) {
+  auto or_null = [](llvm::Expected<lldb::TypeSystemSP> type_system) {
+    return llvm::expectedToOptional(std::move(type_system)).value_or(nullptr);
+  };
+  SymbolContext sc;
+  variable.CalculateSymbolContext(&sc);
+  lldb::TypeSystemSP type_system;
+  if (target_sp && target_sp->GetLanguage())
+    type_system = or_null(target_sp->GetScratchTypeSystemForLanguage(
+        target_sp->GetLanguage().AsLanguageType()));
+  if (!type_system && sc.comp_unit && sc.module_sp)
+    type_system = or_null(
+        sc.module_sp->GetTypeSystemForLanguage(sc.comp_unit->GetLanguage()));
+  if (!type_system && target_sp)
+    type_system = or_null(
+        target_sp->GetScratchTypeSystemForLanguage(lldb::eLanguageTypeUnknown));
+  return type_system;
+}
 
 CompilerType ValueObjectVariable::GetCompilerTypeImpl() {
   Type *var_type = m_variable_sp->GetType();
   if (var_type)
     return var_type->GetForwardCompilerType();
-  return CompilerType();
+
+  // The type didn't resolve. Stay invalid, but attach a fallback type
+  // system.
+  return CompilerType(CompilerType::TypeSystemSPWrapper(
+                          GetFallbackTypeSystem(*m_variable_sp, GetTargetSP())),
+                      nullptr);
 }
 
-ConstString ValueObjectVariable::GetTypeName() {
+std::string ValueObjectVariable::GetTypeName() {
   Type *var_type = m_variable_sp->GetType();
   if (var_type)
     return var_type->GetName();
-  return ConstString();
+  return {};
 }
 
-ConstString ValueObjectVariable::GetDisplayTypeName() {
+std::string ValueObjectVariable::GetDisplayTypeName() {
   Type *var_type = m_variable_sp->GetType();
   if (var_type) {
       const SymbolContext *sc = nullptr;
@@ -94,14 +118,14 @@ ConstString ValueObjectVariable::GetDisplayTypeName() {
         sc = &GetFrameSP()->GetSymbolContext(lldb::eSymbolContextFunction);
       return var_type->GetForwardCompilerType().GetDisplayTypeName(sc);
   }
-  return ConstString();
+  return {};
 }
 
-ConstString ValueObjectVariable::GetQualifiedTypeName() {
+std::string ValueObjectVariable::GetQualifiedTypeName() {
   Type *var_type = m_variable_sp->GetType();
   if (var_type)
     return var_type->GetQualifiedName();
-  return ConstString();
+  return {};
 }
 
 llvm::Expected<uint32_t>
@@ -137,25 +161,6 @@ bool ValueObjectVariable::UpdateValue() {
   m_error.Clear();
 
   Variable *variable = m_variable_sp.get();
-  // Check if the type has size 0. If so, there is nothing to update,
-  // unless the type is C++ where even empty structs have a non-zero
-  // size.
-  CompilerType var_type(GetCompilerType());
-  if (var_type.IsValid() &&
-      var_type.GetMinimumLanguage() == lldb::eLanguageTypeSwift) {
-    ExecutionContext exe_ctx(GetExecutionContextRef());
-    auto size_or_err =
-        var_type.GetByteSize(exe_ctx.GetBestExecutionContextScope());
-    if (!size_or_err) {
-      m_error = Status::FromError(size_or_err.takeError());
-      return false;
-    }
-    if (*size_or_err == 0) {
-      m_value.SetCompilerType(var_type);
-      return m_error.Success();
-    }
-  }
-
   DWARFExpressionList &expr_list = variable->LocationExpressionList();
 
   if (variable->GetLocationIsConstantValueData()) {
@@ -165,11 +170,12 @@ bool ValueObjectVariable::UpdateValue() {
       if (m_data.GetDataStart() && m_data.GetByteSize())
         m_value.SetBytes(m_data.GetDataStart(), m_data.GetByteSize());
       m_value.SetContext(Value::ContextType::Variable, variable);
+    } else if (HasNoStorage()) {
+      m_value.SetCompilerType(GetCompilerType());
     } else
       m_error = Status::FromErrorString("empty constant data");
     // constant bytes can't be edited - sorry
     m_resolved_value.SetContext(Value::ContextType::Invalid, nullptr);
-    SetAddressTypeOfChildren(eAddressTypeInvalid);
     m_resolved_value_is_implicit = true;
   } else {
     lldb::addr_t loclist_base_load_addr = LLDB_INVALID_ADDRESS;
@@ -200,8 +206,18 @@ bool ValueObjectVariable::UpdateValue() {
       m_value.SetContext(Value::ContextType::Variable, variable);
 
       CompilerType compiler_type = GetCompilerType();
-      if (compiler_type.IsValid())
+      if (compiler_type.IsValid()) {
         m_value.SetCompilerType(compiler_type);
+
+        if (lldb::ProcessSP process_sp = GetProcessSP())
+          if (LanguageRuntime *runtime = process_sp->GetLanguageRuntime(
+                  compiler_type.GetMinimumLanguage()))
+            if (llvm::Error err =
+                    runtime->FixupVariableLocation(*variable, m_value)) {
+              m_error = Status::FromError(std::move(err));
+              return false;
+            }
+      }
 
       Value::ValueType value_type = m_value.GetValueType();
 
@@ -228,35 +244,6 @@ bool ValueObjectVariable::UpdateValue() {
 
       Process *process = exe_ctx.GetProcessPtr();
       const bool process_is_alive = process && process->IsAlive();
-
-#ifdef LLDB_ENABLE_SWIFT
-      if (auto type = variable->GetType())
-        if (type->GetForwardCompilerType()
-                .GetTypeSystem()
-                .dyn_cast_or_null<TypeSystemSwift>() &&
-            TypePayloadSwift(type->GetPayload()).IsFixedValueBuffer() &&
-            m_value.GetValueType() == Value::ValueType::FileAddress)
-          if (auto process_sp = GetProcessSP())
-            if (auto runtime = process_sp->GetLanguageRuntime(
-                    compiler_type.GetMinimumLanguage())) {
-              if (!runtime->IsStoredInlineInBuffer(compiler_type)) {
-                if (auto *scs = variable->GetSymbolContextScope()) {
-                  if (auto module_sp = scs->CalculateSymbolContextModule()) {
-                    lldb::addr_t file_addr =
-                      m_value.GetScalar().ULongLong(LLDB_INVALID_ADDRESS);
-                    Address address(file_addr, module_sp->GetSectionList());
-                    Target &target = process_sp->GetTarget();
-                    size_t ptr_size = process_sp->GetAddressByteSize();
-                    lldb::addr_t deref_addr;
-                    // FIXME: Add error handling!
-                    if (target.ReadMemory(address, &deref_addr, ptr_size,
-                                          m_error, process_is_alive))
-                      m_value.GetScalar() = deref_addr;
-                  }
-                }
-              }
-          }
-#endif // LLDB_ENABLE_SWIFT
 
       switch (value_type) {
       case Value::ValueType::Invalid:
@@ -302,6 +289,12 @@ bool ValueObjectVariable::UpdateValue() {
       }
 
       SetValueIsValid(m_error.Success());
+    } else if (HasNoStorage()) {
+      // A variable whose type occupies no memory needs no location.
+      llvm::consumeError(maybe_value.takeError());
+      m_value.SetCompilerType(GetCompilerType());
+      m_resolved_value.SetContext(Value::ContextType::Invalid, nullptr);
+      m_resolved_value_is_implicit = true;
     } else {
       m_error = Status::FromError(maybe_value.takeError());
       // could not find location, won't allow editing
@@ -415,10 +408,12 @@ const char *ValueObjectVariable::GetLocationAsCString() {
     return ValueObject::GetLocationAsCString();
 }
 
-bool ValueObjectVariable::CanSetValue() {
+llvm::Error ValueObjectVariable::CanSetValue() {
   // Refresh the resolved location so m_resolved_value_is_implicit is current.
   UpdateValueIfNeeded();
-  return !m_resolved_value_is_implicit && ValueObject::CanSetValue();
+  if (m_resolved_value_is_implicit)
+    return llvm::createStringError("variable is not in a writable location");
+  return ValueObject::CanSetValue();
 }
 
 bool ValueObjectVariable::SetValueFromCString(const char *value_str,
@@ -428,8 +423,8 @@ bool ValueObjectVariable::SetValueFromCString(const char *value_str,
     return false;
   }
 
-  if (m_resolved_value_is_implicit) {
-    error = Status::FromErrorString("Cannot change the value of a constant");
+  if (llvm::Error err = CanSetValue()) {
+    error = Status::FromError(std::move(err));
     return false;
   }
 
@@ -462,8 +457,8 @@ bool ValueObjectVariable::SetData(DataExtractor &data, Status &error) {
     return false;
   }
 
-  if (m_resolved_value_is_implicit) {
-    error = Status::FromErrorString("Cannot change the value of a constant");
+  if (llvm::Error err = CanSetValue()) {
+    error = Status::FromError(std::move(err));
     return false;
   }
 

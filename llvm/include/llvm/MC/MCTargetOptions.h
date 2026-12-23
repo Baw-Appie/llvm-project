@@ -14,6 +14,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Compression.h"
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -52,6 +53,9 @@ enum class RelocSectionSymType {
 };
 
 class StringRef;
+namespace cl {
+class LibraryOptionsContext;
+} // namespace cl
 
 class MCTargetOptions {
 public:
@@ -83,11 +87,17 @@ public:
 
   bool ImplicitMapSyms = false;
 
+  /// Use relocations for DWARF cross-section offsets in Mach-O.
+  bool MachORelocatableDwarf = false;
+
   // If true, prefer R_X86_64_[REX_]GOTPCRELX to R_X86_64_GOTPCREL on x86-64
   // ELF.
   bool X86RelaxRelocations = true;
 
   bool X86Sse2Avx = false;
+
+  // Disable the integrated assembler.
+  bool DisableIntegratedAS = false;
 
   // For ELF relocations, controls section symbol conversion.
   RelocSectionSymType RelocSectionSym = RelocSectionSymType::All;
@@ -97,6 +107,9 @@ public:
   EmitDwarfUnwindType EmitDwarfUnwind;
 
   int DwarfVersion = 0;
+
+  /// If greater than 0, overrides the default MCAsmInfo binutils version.
+  std::pair<int, int> BinutilsVersion = {0, 0};
 
   enum DwarfDirectory {
     // Force disable
@@ -144,7 +157,16 @@ public:
   // (personality/LSDA/TType already default to sdata8).
   bool LargeEHEncoding = false;
 
+  // The library options of the compilation, usually its LLVMContext's.
+  // TODO: Make it non-null once every tool sets it. Null means the global
+  // values.
+  const cl::LibraryOptionsContext *LibraryOptions = nullptr;
+
   LLVM_ABI MCTargetOptions();
+
+  /// Parse a binutils version string ("major[.minor]" or "none") into a
+  /// (major, minor) pair. "none" maps to {INT_MAX, INT_MAX}.
+  LLVM_ABI static std::pair<int, int> parseBinutilsVersion(StringRef Version);
 
   /// getABIName - If this returns a non-empty string this represents the
   /// textual name of the ABI that we want the backend to use, e.g. o32, or

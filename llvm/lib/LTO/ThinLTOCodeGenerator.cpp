@@ -15,7 +15,9 @@
 #include "llvm/CAS/ActionCache.h"
 #include "llvm/CAS/BuiltinUnifiedCASDatabases.h"
 #include "llvm/CAS/ObjectStore.h"
+#include "llvm/Passes/RunCodeGen.h"
 #include "llvm/RemoteCachingService/Client.h"
+#include "llvm/Support/CodeGen.h"
 #include "llvm/Support/CommandLine.h"
 
 #include "llvm/ADT/ScopeExit.h"
@@ -27,6 +29,7 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
@@ -43,11 +46,13 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Remarks/HotnessThresholdParser.h"
+#include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/CachePruning.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/LibraryOptionsContext.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SHA1.h"
@@ -62,6 +67,7 @@
 #include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/FunctionImport.h"
 #include "llvm/Transforms/IPO/Internalize.h"
+#include "llvm/Transforms/IPO/SampleProfile.h"
 #include "llvm/Transforms/IPO/WholeProgramDevirt.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 
@@ -91,7 +97,6 @@ extern cl::opt<std::optional<uint64_t>, false, remarks::HotnessThresholdParser>
 extern cl::opt<std::string> RemarksFormat;
 extern cl::opt<bool> LTORunCSIRInstr;
 extern cl::opt<std::string> LTOCSIRProfile;
-extern cl::opt<std::string> SampleProfileFile;
 }
 
 // Default to using all available threads in the system, but using only one
@@ -108,6 +113,16 @@ static cl::opt<bool> DeterministicCheck(
     cl::init((bool)sys::Process::GetEnv(
         "LLVM_CACHE_CHECK_REPRODUCIBLE_CACHING_ISSUES")),
     cl::Hidden);
+static cl::opt<unsigned> CacheTimeoutMs(
+    "thinlto-cache-timeout-ms",
+    cl::desc("How long to wait for outstanding thinLTO cache requests after "
+             "all objects are produced, in milliseconds"),
+    cl::init(5000), cl::Hidden);
+static cl::opt<unsigned> CacheCancelTimeoutMs(
+    "thinlto-cache-cancel-timeout-ms",
+    cl::desc("How long to wait for cancelled thinLTO cache requests before "
+             "abandoning them, in milliseconds"),
+    cl::init(1000), cl::Hidden);
 static cl::opt<bool> StrictCASErrors(
     "thinlto-strict-cas-errors",
     cl::desc("Treat CAS errors during ThinLTO as fatal errors"),
@@ -232,7 +247,6 @@ static std::unique_ptr<Module> loadModuleFromInput(lto::InputFile *Input,
                                                    bool Lazy,
                                                    bool IsImporting) {
   auto &Mod = Input->getSingleBitcodeModule();
-  SMDiagnostic Err;
   Expected<std::unique_ptr<Module>> ModuleOrErr =
       Lazy ? Mod.getLazyModule(Context,
                                /* ShouldLazyLoadMetadata */ true, IsImporting)
@@ -288,9 +302,12 @@ static void optimizeModule(Module &TheModule, TargetMachine &TM,
     PGOOpt = PGOOptions(LTOCSIRProfile, "", "",
                         /*MemoryProfile=*/"", PGOOptions::IRUse,
                         PGOOptions::CSIRUse, PGOOptions::ColdFuncOpt::Default);
-  } else if (!SampleProfileFile.empty()) {
+  } else if (StringRef SampleProfileFile =
+                 SampleProfileLoaderPass::getSampleProfileFile(
+                     TheModule.getContext());
+             !SampleProfileFile.empty()) {
     PGOOpt =
-        PGOOptions(SampleProfileFile, "", "",
+        PGOOptions(SampleProfileFile.str(), "", "",
                    /*MemoryProfile=*/"", PGOOptions::SampleUse,
                    PGOOptions::NoCSAction, PGOOptions::ColdFuncOpt::Default);
   }
@@ -305,7 +322,7 @@ static void optimizeModule(Module &TheModule, TargetMachine &TM,
   PipelineTuningOptions PTO;
   PTO.LoopVectorization = true;
   PTO.SLPVectorization = true;
-  PassBuilder PB(&TM, PTO, PGOOpt, &PIC);
+  PassBuilder PB(TheModule.getContext(), &TM, PTO, PGOOpt, &PIC);
 
   std::unique_ptr<TargetLibraryInfoImpl> TLII(
       new TargetLibraryInfoImpl(TM.getTargetTriple(), TM.Options.VecLib));
@@ -391,19 +408,54 @@ static std::unique_ptr<MemoryBuffer> codegenModule(Module &TheModule,
   // CodeGen
   {
     raw_svector_ostream OS(OutputBuffer);
-    legacy::PassManager PM;
-
-    // Setup the codegen now.
-    if (TM.addPassesToEmitFile(PM, OS, nullptr, CodeGenFileType::ObjectFile,
-                               /* DisableVerify */ true))
-      report_fatal_error("Failed to setup codegen");
-
-    // Run codegen now. resulting binary is in OutputBuffer.
-    PM.run(TheModule);
+    if (runCodeGenPipeline(TM, TheModule, OS, nullptr, nullptr,
+                           CodeGenFileType::ObjectFile))
+      report_fatal_error("Failed to run codegen");
   }
   return std::make_unique<SmallVectorMemoryBuffer>(
       std::move(OutputBuffer), /*RequiresNullTerminator=*/false);
 }
+
+template <class T> class ThinLTOCodeGeneratorImpl::Awaitable {
+  T Value;
+  std::mutex Mutex;
+  std::condition_variable Channel;
+
+public:
+  explicit Awaitable(T Value) : Value(std::move(Value)) {}
+
+  bool check(llvm::function_ref<bool(const T &)> Cond) {
+    std::lock_guard Lock{Mutex};
+    return Cond(Value);
+  }
+
+  void wait(llvm::function_ref<bool(const T &)> Cond) {
+    std::unique_lock Lock{Mutex};
+    if (Cond(Value))
+      return;
+
+    Channel.wait(Lock, [&]() { return Cond(Value); });
+  }
+
+  template <class Duration>
+  bool waitFor(Duration MaxDuration, llvm::function_ref<bool(const T &)> Cond) {
+    std::unique_lock Lock{Mutex};
+    if (Cond(Value))
+      return true;
+
+    return Channel.wait_for(Lock, MaxDuration, [&]() { return Cond(Value); });
+  }
+
+  T apply(llvm::function_ref<void(T &)> Modifier) {
+    T Result = [&]() {
+      std::lock_guard Lock{Mutex};
+      Modifier(Value);
+      return Value;
+    }();
+    Channel.notify_one();
+    return Result;
+  }
+};
 
 namespace {
 
@@ -510,15 +562,44 @@ struct CancellationToken {
 
     using RetTy = std::optional<decltype(ReleaseHandleOnScopeExit)>;
 
+    // Check under the lock, so that requestCancellation() either waits for
+    // this handle or this handle observes the cancellation.
+    std::unique_lock Lock(Mutex);
     if (WantsToExit) {
       ReleaseHandleOnScopeExit.release();
       return RetTy{};
     }
 
-    std::unique_lock Lock(Mutex);
     ++ExitBlockers;
 
     return RetTy{std::move(ReleaseHandleOnScopeExit)};
+  }
+};
+
+/// The asynchronous CAS requests that a run started, so that it can cancel the
+/// ones still in flight when it stops waiting for them. Their callbacks don't
+/// remove them, because a callback can run before the request that it belongs
+/// to was added, and cancelling a request that has completed does nothing.
+class CancellableCASRequests {
+  std::mutex Mutex;
+  std::vector<std::unique_ptr<cas::Cancellable>> Requests;
+  bool Cancelled = false;
+
+public:
+  void add(std::unique_ptr<cas::Cancellable> Request) {
+    if (!Request)
+      return;
+    std::lock_guard Lock(Mutex);
+    if (Cancelled)
+      Request->cancel();
+    Requests.push_back(std::move(Request));
+  }
+
+  void cancelAll() {
+    std::lock_guard Lock(Mutex);
+    Cancelled = true;
+    for (auto &Request : Requests)
+      Request->cancel();
   }
 };
 
@@ -610,10 +691,17 @@ public:
   // the current list of export/import, and offer an interface to query to
   // access the content in the cache.
   CASModuleCacheEntry(
+      std::shared_ptr<CancellationToken> GetCancelTok,
+      std::shared_ptr<CancellationToken> PutCancelTok,
+      std::shared_ptr<Awaitable<std::size_t>> PendingRequests,
+      std::shared_ptr<CancellableCASRequests> CancelRequests,
       cas::ObjectStore &CAS, cas::ActionCache &Cache, std::string Key,
       std::function<void(llvm::function_ref<void(raw_ostream &OS)>)> Logger)
-      : CAS(CAS), Cache(Cache), ID(createCASProxyOrAbort(CAS, Key)),
-        Logger(std::move(Logger)) {}
+      : GetCancelTok(std::move(GetCancelTok)),
+        PutCancelTok(std::move(PutCancelTok)),
+        PendingRequests(std::move(PendingRequests)),
+        CancelRequests(std::move(CancelRequests)), CAS(CAS), Cache(Cache),
+        ID(createCASProxyOrAbort(CAS, Key)), Logger(std::move(Logger)) {}
 
   std::string getEntryPath() final {
     return ID.toString();
@@ -622,7 +710,18 @@ public:
   void tryLoadingBuffer(
       std::function<void(ErrorOr<std::unique_ptr<MemoryBuffer>>)> Cb) final {
     auto LookupStart = std::chrono::steady_clock::now();
-    Cache.getAsync(ID, /*Globally=*/true, [=](auto KeyID) {
+    // The callbacks may run after this entry was destroyed, so they only use
+    // copies of the cancellation token and the request count until they
+    // checked for cancellation.
+    auto CancelTok = GetCancelTok;
+    auto Requests = PendingRequests;
+    Requests->apply(beginRequest);
+    auto OnLookup = [=](auto KeyID) {
+      llvm::scope_exit EndRequest([&] { Requests->apply(endRequest); });
+      auto CancelTokHandle = CancelTok->acquireHandle();
+      if (!CancelTokHandle)
+        return consumeError(KeyID.takeError());
+
       if (Logger) {
         auto LookupEnd = std::chrono::steady_clock::now();
         auto Seconds =
@@ -644,7 +743,13 @@ public:
         return Cb(std::error_code());
 
       auto LoadStart = std::chrono::steady_clock::now();
-      CAS.getProxyAsync(*MaybeKeyID, [=](auto MaybeObject) {
+      Requests->apply(beginRequest);
+      auto OnLoad = [=](auto MaybeObject) {
+        llvm::scope_exit EndRequest([&] { Requests->apply(endRequest); });
+        auto CancelTokHandle = CancelTok->acquireHandle();
+        if (!CancelTokHandle)
+          return consumeError(MaybeObject.takeError());
+
         if (Logger) {
           auto LoadEnd = std::chrono::steady_clock::now();
           auto Seconds =
@@ -667,8 +772,14 @@ public:
           return Cb(std::error_code());
 
         return Cb((*MaybeObject)->getMemoryBuffer("", /*NullTerminated=*/true));
-      });
-    });
+      };
+      std::unique_ptr<cas::Cancellable> Load;
+      CAS.getProxyAsync(*MaybeKeyID, std::move(OnLoad), &Load);
+      CancelRequests->add(std::move(Load));
+    };
+    std::unique_ptr<cas::Cancellable> Lookup;
+    Cache.getAsync(ID, /*Globally=*/true, std::move(OnLookup), &Lookup);
+    CancelRequests->add(std::move(Lookup));
   }
 
   void write(const MemoryBuffer &OutputBuffer, std::function<void()> Cb) final {
@@ -680,7 +791,18 @@ public:
     }
 
     auto UpdateStart = std::chrono::steady_clock::now();
-    Cache.putAsync(ID, Proxy->getID(), /*Globally=*/true, [=](auto Err) {
+    // The callback may run after this entry was destroyed, so it only uses
+    // copies of the cancellation token and the request count until it
+    // checked for cancellation.
+    auto CancelTok = PutCancelTok;
+    auto Requests = PendingRequests;
+    Requests->apply(beginRequest);
+    auto OnUpdate = [=](auto Err) {
+      llvm::scope_exit EndRequest([&] { Requests->apply(endRequest); });
+      auto CancelTokHandle = CancelTok->acquireHandle();
+      if (!CancelTokHandle)
+        return consumeError(std::move(Err));
+
       if (Logger) {
         auto UpdateEnd = std::chrono::steady_clock::now();
         auto Seconds =
@@ -692,12 +814,23 @@ public:
       }
 
       if (Err)
-        report_fatal_error(std::move(Err));
+        handleCASError(std::move(Err), Logger);
       Cb();
-    });
+    };
+    std::unique_ptr<cas::Cancellable> Update;
+    Cache.putAsync(ID, Proxy->getID(), /*Globally=*/true, std::move(OnUpdate),
+                   &Update);
+    CancelRequests->add(std::move(Update));
   }
 
 private:
+  static void beginRequest(std::size_t &Count) { ++Count; }
+  static void endRequest(std::size_t &Count) { --Count; }
+
+  std::shared_ptr<CancellationToken> GetCancelTok;
+  std::shared_ptr<CancellationToken> PutCancelTok;
+  std::shared_ptr<Awaitable<std::size_t>> PendingRequests;
+  std::shared_ptr<CancellableCASRequests> CancelRequests;
   cas::ObjectStore &CAS;
   cas::ActionCache &Cache;
   cas::CASID ID;
@@ -919,7 +1052,7 @@ ProcessThinLTOModule(Module &TheModule, ModuleSummaryIndex &Index,
   // When linking an ELF shared object, dso_local should be dropped. We
   // conservatively do this for -fpic.
   bool ClearDSOLocalOnDeclarations =
-      TM.getTargetTriple().isOSBinFormatELF() &&
+      TheModule.getTargetTriple().isOSBinFormatELF() &&
       TM.getRelocationModel() != Reloc::Static &&
       TheModule.getPIELevel() == PIELevel::Default;
 
@@ -983,7 +1116,7 @@ ProcessThinLTOModule(Module &TheModule, ModuleSummaryIndex &Index,
 /// at least one copy kept) and a compile-time optimization (to drop duplicate
 /// copies when possible).
 static void resolvePrevailingInIndex(
-    ModuleSummaryIndex &Index,
+    const cl::LibraryOptionsContext &LibraryOptions, ModuleSummaryIndex &Index,
     StringMap<std::map<GlobalValue::GUID, GlobalValue::LinkageTypes>>
         &ResolvedODR,
     const DenseSet<GlobalValue::GUID> &GUIDPreservedSymbols,
@@ -1006,16 +1139,21 @@ static void resolvePrevailingInIndex(
 
   // TODO Conf.VisibilityScheme can be lto::Config::ELF for ELF.
   lto::Config Conf;
-  thinLTOResolvePrevailingInIndex(Conf, Index, isPrevailing, recordNewLinkage,
-                                  GUIDPreservedSymbols);
+  thinLTOResolvePrevailingInIndex(LibraryOptions, Conf, Index, isPrevailing,
+                                  recordNewLinkage, GUIDPreservedSymbols);
 }
 
 // Initialize the TargetMachine builder for a given Triple
-static void initTMBuilder(TargetMachineBuilder &TMBuilder,
+static void initTMBuilder(const cl::LibraryOptionsContext &LibraryOptions,
+                          TargetMachineBuilder &TMBuilder,
                           const Triple &TheTriple) {
   if (TMBuilder.MCpu.empty())
     TMBuilder.MCpu = lto::getThinLTODefaultCPU(TheTriple);
   TMBuilder.TheTriple = std::move(TheTriple);
+  // If data-sections is not explicitly set or unset, set data-sections by
+  // default to match the behaviour of lld and gold plugin.
+  if (!codegen::getExplicitDataSections(LibraryOptions))
+    TMBuilder.Options.DataSections = true;
 }
 
 std::optional<std::string> ModuleCacheEntry::computeCacheKey(
@@ -1158,6 +1296,8 @@ std::unique_ptr<ModuleCacheEntry> ThinLTOCodeGenerator::createModuleCacheEntry(
 static std::unique_ptr<AsyncModuleCacheEntry> createAsyncModuleCacheEntry(
     std::shared_ptr<CancellationToken> GetCancelTok,
     std::shared_ptr<CancellationToken> PutCancelTok,
+    std::shared_ptr<Awaitable<std::size_t>> PendingCASRequests,
+    std::shared_ptr<CancellableCASRequests> CancelRequests,
     ThinLTOCodeGenerator::CachingOptions &CacheOptions,
     const ModuleSummaryIndex &Index, StringRef ModuleID, StringRef OutputPath,
     const FunctionImporter::ImportMapTy &ImportList,
@@ -1178,8 +1318,9 @@ static std::unique_ptr<AsyncModuleCacheEntry> createAsyncModuleCacheEntry(
   case ThinLTOCodeGenerator::CachingOptions::CacheType::CAS:
   case ThinLTOCodeGenerator::CachingOptions::CacheType::PluginCAS:
     return std::make_unique<CASModuleCacheEntry>(
-        *CacheOptions.CAS, *CacheOptions.Cache, std::move(*Key),
-        std::move(Logger));
+        GetCancelTok, PutCancelTok, std::move(PendingCASRequests),
+        std::move(CancelRequests), *CacheOptions.CAS, *CacheOptions.Cache,
+        std::move(*Key), std::move(Logger));
   case ThinLTOCodeGenerator::CachingOptions::CacheType::RemoteService:
     return std::make_unique<RemoteModuleCacheEntry>(
         GetCancelTok, PutCancelTok, *CacheOptions.Service, OutputPath,
@@ -1187,6 +1328,27 @@ static std::unique_ptr<AsyncModuleCacheEntry> createAsyncModuleCacheEntry(
   case ThinLTOCodeGenerator::CachingOptions::CacheType::CacheDirectory:
     llvm_unreachable("creating async module cache entry in sync context");
   }
+}
+
+ThinLTOCodeGenerator::~ThinLTOCodeGenerator() {
+  // run() cancelled the cache requests that it stopped waiting for, but they
+  // may still be in flight. Wait for them, but not for long.
+  if (!PendingCASRequests ||
+      PendingCASRequests->waitFor(
+          std::chrono::milliseconds(CacheCancelTimeoutMs),
+          [](std::size_t Count) { return Count == 0; }))
+    return;
+
+  // Abandon them. They hold references to the CAS, so the callback of the last
+  // one would release it from a plugin thread, and destroy the store while
+  // ObjectStore::getProxyAsync() still uses it. Keep it alive until the process
+  // exits instead.
+  if (CacheLogging)
+    errs() << "Abandoned outstanding cache requests\n";
+  BuryPointer(std::make_unique<std::shared_ptr<cas::ObjectStore>>(
+      std::move(CacheOptions.CAS)));
+  BuryPointer(std::make_unique<std::shared_ptr<cas::ActionCache>>(
+      std::move(CacheOptions.Cache)));
 }
 
 void ThinLTOCodeGenerator::addModule(StringRef Identifier, StringRef Data) {
@@ -1201,12 +1363,13 @@ void ThinLTOCodeGenerator::addModule(StringRef Identifier, StringRef Data) {
   Triple TheTriple(TripleStr);
 
   if (Modules.empty())
-    initTMBuilder(TMBuilder, Triple(TheTriple));
+    initTMBuilder(LibraryOptions, TMBuilder, Triple(TheTriple));
   else if (TMBuilder.TheTriple != TheTriple) {
     if (!TMBuilder.TheTriple.isCompatibleWith(TheTriple))
       report_fatal_error("ThinLTO modules with incompatible triples not "
                          "supported");
-    initTMBuilder(TMBuilder, Triple(TMBuilder.TheTriple.merge(TheTriple)));
+    initTMBuilder(LibraryOptions, TMBuilder,
+                  Triple(TMBuilder.TheTriple.merge(TheTriple)));
   }
 
   Modules.emplace_back(std::move(*InputOrError));
@@ -1298,7 +1461,7 @@ struct IsPrevailing {
 } // namespace
 
 static void computeDeadSymbolsInIndex(
-    ModuleSummaryIndex &Index,
+    const cl::LibraryOptionsContext &LibraryOptions, ModuleSummaryIndex &Index,
     const DenseSet<GlobalValue::GUID> &GUIDPreservedSymbols) {
   // We have no symbols resolution available. And can't do any better now in the
   // case where the prevailing symbol is in a native object. It can be refined
@@ -1306,8 +1469,8 @@ static void computeDeadSymbolsInIndex(
   auto isPrevailing = [&](GlobalValue::GUID G) {
     return PrevailingType::Unknown;
   };
-  computeDeadSymbolsWithConstProp(Index, GUIDPreservedSymbols, isPrevailing,
-                                  /* ImportEnabled = */ true);
+  computeDeadSymbolsWithConstProp(LibraryOptions, Index, GUIDPreservedSymbols,
+                                  isPrevailing, /* ImportEnabled = */ true);
 }
 
 static std::string computeThinLTOOutputPath(unsigned count,
@@ -1341,7 +1504,7 @@ void ThinLTOCodeGenerator::promote(Module &TheModule, ModuleSummaryIndex &Index,
   addUsedSymbolToPreservedGUID(File, GUIDPreservedSymbols);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, Index, GUIDPreservedSymbols);
 
   // Compute prevailing symbols
   DenseMap<GlobalValue::GUID, const GlobalValueSummary *> PrevailingCopy;
@@ -1350,14 +1513,14 @@ void ThinLTOCodeGenerator::promote(Module &TheModule, ModuleSummaryIndex &Index,
   // Generate import/export list
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
 
   // Resolve prevailing symbols
   StringMap<std::map<GlobalValue::GUID, GlobalValue::LinkageTypes>> ResolvedODR;
-  resolvePrevailingInIndex(Index, ResolvedODR, GUIDPreservedSymbols,
-                           PrevailingCopy);
+  resolvePrevailingInIndex(LibraryOptions, Index, ResolvedODR,
+                           GUIDPreservedSymbols, PrevailingCopy);
 
   thinLTOFinalizeInModule(TheModule,
                           ModuleToDefinedGVSummaries[ModuleIdentifier],
@@ -1393,7 +1556,7 @@ void ThinLTOCodeGenerator::crossModuleImport(Module &TheModule,
   addUsedSymbolToPreservedGUID(File, GUIDPreservedSymbols);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, Index, GUIDPreservedSymbols);
 
   // Compute prevailing symbols
   DenseMap<GlobalValue::GUID, const GlobalValueSummary *> PrevailingCopy;
@@ -1402,7 +1565,7 @@ void ThinLTOCodeGenerator::crossModuleImport(Module &TheModule,
   // Generate import/export list
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
   auto &ImportList = ImportLists[TheModule.getModuleIdentifier()];
@@ -1433,7 +1596,7 @@ void ThinLTOCodeGenerator::gatherImportedSummariesForModule(
   addUsedSymbolToPreservedGUID(File, GUIDPreservedSymbols);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, Index, GUIDPreservedSymbols);
 
   // Compute prevailing symbols
   DenseMap<GlobalValue::GUID, const GlobalValueSummary *> PrevailingCopy;
@@ -1442,7 +1605,7 @@ void ThinLTOCodeGenerator::gatherImportedSummariesForModule(
   // Generate import/export list
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
 
@@ -1471,7 +1634,7 @@ void ThinLTOCodeGenerator::emitImports(Module &TheModule, StringRef OutputName,
   addUsedSymbolToPreservedGUID(File, GUIDPreservedSymbols);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, Index, GUIDPreservedSymbols);
 
   // Compute prevailing symbols
   DenseMap<GlobalValue::GUID, const GlobalValueSummary *> PrevailingCopy;
@@ -1480,7 +1643,7 @@ void ThinLTOCodeGenerator::emitImports(Module &TheModule, StringRef OutputName,
   // Generate import/export list
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
 
@@ -1506,7 +1669,7 @@ void ThinLTOCodeGenerator::emitImports(Module &TheModule, StringRef OutputName,
 void ThinLTOCodeGenerator::internalize(Module &TheModule,
                                        ModuleSummaryIndex &Index,
                                        const lto::InputFile &File) {
-  initTMBuilder(TMBuilder, TheModule.getTargetTriple());
+  initTMBuilder(LibraryOptions, TMBuilder, TheModule.getTargetTriple());
   auto ModuleCount = Index.modulePaths().size();
   auto ModuleIdentifier = TheModule.getModuleIdentifier();
 
@@ -1521,7 +1684,7 @@ void ThinLTOCodeGenerator::internalize(Module &TheModule,
   Index.collectDefinedGVSummariesPerModule(ModuleToDefinedGVSummaries);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, Index, GUIDPreservedSymbols);
 
   // Compute prevailing symbols
   DenseMap<GlobalValue::GUID, const GlobalValueSummary *> PrevailingCopy;
@@ -1530,7 +1693,7 @@ void ThinLTOCodeGenerator::internalize(Module &TheModule,
   // Generate import/export list
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
   auto &ExportList = ExportLists[ModuleIdentifier];
@@ -1542,8 +1705,8 @@ void ThinLTOCodeGenerator::internalize(Module &TheModule,
 
   // Resolve prevailing symbols
   StringMap<std::map<GlobalValue::GUID, GlobalValue::LinkageTypes>> ResolvedODR;
-  resolvePrevailingInIndex(Index, ResolvedODR, GUIDPreservedSymbols,
-                           PrevailingCopy);
+  resolvePrevailingInIndex(LibraryOptions, Index, ResolvedODR,
+                           GUIDPreservedSymbols, PrevailingCopy);
 
   // Promote the exported values in the index, so that they are promoted
   // in the module.
@@ -1567,7 +1730,7 @@ void ThinLTOCodeGenerator::internalize(Module &TheModule,
  * Perform post-importing ThinLTO optimizations.
  */
 void ThinLTOCodeGenerator::optimize(Module &TheModule) {
-  initTMBuilder(TMBuilder, TheModule.getTargetTriple());
+  initTMBuilder(LibraryOptions, TMBuilder, TheModule.getTargetTriple());
 
   // Optimize now
   optimizeModule(TheModule, *TMBuilder.create(), OptLevel, Freestanding,
@@ -1596,48 +1759,6 @@ ThinLTOCodeGenerator::writeGeneratedObject(StringRef OutputPath,
   OS << OutputBuffer.getBuffer();
   return std::string(OutputPath);
 }
-
-template <class T>
-class Awaitable {
-  T Value;
-  std::mutex Mutex;
-  std::condition_variable Channel;
-
-public:
-  explicit Awaitable(T Value) : Value(std::move(Value)) {}
-
-  bool check(llvm::function_ref<bool(const T &)> Cond) {
-    std::lock_guard Lock{Mutex};
-    return Cond(Value);
-  }
-
-  void wait(llvm::function_ref<bool(const T &)> Cond) {
-    std::unique_lock Lock{Mutex};
-    if (Cond(Value))
-      return;
-
-    Channel.wait(Lock, [&]() { return Cond(Value); });
-  }
-
-  template <class Duration>
-  bool waitFor(Duration MaxDuration, llvm::function_ref<bool(const T &)> Cond) {
-    std::unique_lock Lock{Mutex};
-    if (Cond(Value))
-      return true;
-
-    return Channel.wait_for(Lock, MaxDuration, [&]() { return Cond(Value); });
-  }
-
-  T apply(llvm::function_ref<void(T &)> Modifier) {
-    T Result = [&]() {
-      std::lock_guard Lock{Mutex};
-      Modifier(Value);
-      return Value;
-    }();
-    Channel.notify_one();
-    return Result;
-  }
-};
 
 // Main entry point for the ThinLTO processing
 void ThinLTOCodeGenerator::run() {
@@ -1694,25 +1815,27 @@ void ThinLTOCodeGenerator::run() {
     DefaultThreadPool Pool;
     int count = 0;
     for (auto &Mod : Modules) {
-      Pool.async([&](int count) {
-        LLVMContext Context;
-        Context.setDiscardValueNames(LTODiscardValueNames);
+      Pool.async(
+          [&](int count) {
+            LLVMContext Context(&LibraryOptions);
+            Context.setDiscardValueNames(LTODiscardValueNames);
 
-        std::string OutputPath = computeThinLTOOutputPath(
-            count, SavedObjectsDirectoryPath, TMBuilder);
+            std::string OutputPath = computeThinLTOOutputPath(
+                count, SavedObjectsDirectoryPath, TMBuilder);
 
-        // Parse module now
-        auto TheModule = loadModuleFromInput(Mod.get(), Context, false,
-                                             /*IsImporting*/ false);
+            // Parse module now
+            auto TheModule = loadModuleFromInput(Mod.get(), Context, false,
+                                                 /*IsImporting*/ false);
 
-        // CodeGen
-        auto OutputBuffer = codegenModule(*TheModule, *TMBuilder.create());
-        if (UseBufferAPI)
-          ProducedBinaries[count] = std::move(OutputBuffer);
-        else
-          ProducedBinaryFiles[count] =
-              writeGeneratedObject(OutputPath, nullptr, *OutputBuffer);
-      }, count++);
+            // CodeGen
+            auto OutputBuffer = codegenModule(*TheModule, *TMBuilder.create());
+            if (UseBufferAPI)
+              ProducedBinaries[count] = std::move(OutputBuffer);
+            else
+              ProducedBinaryFiles[count] =
+                  writeGeneratedObject(OutputPath, nullptr, *OutputBuffer);
+          },
+          count++);
     }
 
     return;
@@ -1753,16 +1876,17 @@ void ThinLTOCodeGenerator::run() {
     addUsedSymbolToPreservedGUID(*M, GUIDPreservedSymbols);
 
   // Compute "dead" symbols, we don't want to import/export these!
-  computeDeadSymbolsInIndex(*Index, GUIDPreservedSymbols);
+  computeDeadSymbolsInIndex(LibraryOptions, *Index, GUIDPreservedSymbols);
 
   // Currently there is no support for enabling whole program visibility via a
   // linker option in the old LTO API, but this call allows it to be specified
   // via the internal option. Must be done before WPD below.
-  if (hasWholeProgramVisibility(/* WholeProgramVisibilityEnabledInLTO */ false))
+  if (hasWholeProgramVisibility(LibraryOptions,
+                                /* WholeProgramVisibilityEnabledInLTO */ false))
     Index->setWithWholeProgramVisibility();
 
   // FIXME: This needs linker information via a TBD new interface
-  updateVCallVisibilityInIndex(*Index,
+  updateVCallVisibilityInIndex(LibraryOptions, *Index,
                                /*WholeProgramVisibilityEnabledInLTO=*/false,
                                // FIXME: These need linker information via a
                                // TBD new interface.
@@ -1774,7 +1898,8 @@ void ThinLTOCodeGenerator::run() {
   // performing IR-based WPD in hybrid regular/thin LTO mode).
   std::map<ValueInfo, std::vector<VTableSlotSummary>> LocalWPDTargetsMap;
   std::set<GlobalValue::GUID> ExportedGUIDs;
-  runWholeProgramDevirtOnIndex(*Index, ExportedGUIDs, LocalWPDTargetsMap);
+  runWholeProgramDevirtOnIndex(LibraryOptions, *Index, ExportedGUIDs,
+                               LocalWPDTargetsMap, nullptr);
   GUIDPreservedSymbols.insert_range(ExportedGUIDs);
 
   // Compute prevailing symbols
@@ -1785,7 +1910,7 @@ void ThinLTOCodeGenerator::run() {
   // combined index.
   FunctionImporter::ImportListsTy ImportLists(ModuleCount);
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(ModuleCount);
-  ComputeCrossModuleImport(*Index, ModuleToDefinedGVSummaries,
+  ComputeCrossModuleImport(LibraryOptions, *Index, ModuleToDefinedGVSummaries,
                            IsPrevailing(PrevailingCopy), ImportLists,
                            ExportLists);
 
@@ -1797,8 +1922,8 @@ void ThinLTOCodeGenerator::run() {
 
   // Resolve prevailing symbols, this has to be computed early because it
   // impacts the caching.
-  resolvePrevailingInIndex(*Index, ResolvedODR, GUIDPreservedSymbols,
-                           PrevailingCopy);
+  resolvePrevailingInIndex(LibraryOptions, *Index, ResolvedODR,
+                           GUIDPreservedSymbols, PrevailingCopy);
 
   // Use global summary-based analysis to identify symbols that can be
   // internalized (because they aren't exported or preserved as per callback).
@@ -1810,7 +1935,8 @@ void ThinLTOCodeGenerator::run() {
       *Index, IsExported(ExportLists, GUIDPreservedSymbols),
       IsPrevailing(PrevailingCopy));
 
-  thinLTOPropagateFunctionAttrs(*Index, IsPrevailing(PrevailingCopy));
+  thinLTOPropagateFunctionAttrs(LibraryOptions, *Index,
+                                IsPrevailing(PrevailingCopy));
 
   // Make sure that every module has an entry in the ExportLists, ImportList,
   // GVSummary and ResolvedODR maps to enable threaded access to these maps
@@ -1859,6 +1985,8 @@ void ThinLTOCodeGenerator::run() {
 
     auto GetCancelTok = std::make_shared<CancellationToken>();
     auto PutCancelTok = std::make_shared<CancellationToken>();
+    PendingCASRequests = std::make_shared<Awaitable<std::size_t>>(0);
+    auto CancelRequests = std::make_shared<CancellableCASRequests>();
 
     Awaitable<std::size_t> WrittenObjects{0};
     Awaitable<std::size_t> HandledCacheReads{0};
@@ -1886,6 +2014,10 @@ void ThinLTOCodeGenerator::run() {
     };
 
     auto WriteCache = [&, PutCancelTok](int count) {
+      auto CancelTokHandle = PutCancelTok->acquireHandle();
+      if (!CancelTokHandle)
+        return;
+
       if (count == -1) {
         HandledCacheWrites.apply(Increment);
         return;
@@ -1929,9 +2061,10 @@ void ThinLTOCodeGenerator::run() {
           IndexCount, SavedObjectsDirectoryPath, TMBuilder);
 
       auto &CacheEntry = Infos[IndexCount].Entry = createAsyncModuleCacheEntry(
-          GetCancelTok, PutCancelTok, CacheOptions, *Index, ModuleIdentifier,
-          OutputPath, ImportLists[ModuleIdentifier],
-          ExportLists[ModuleIdentifier], ResolvedODR[ModuleIdentifier],
+          GetCancelTok, PutCancelTok, PendingCASRequests, CancelRequests,
+          CacheOptions, *Index, ModuleIdentifier, OutputPath,
+          ImportLists[ModuleIdentifier], ExportLists[ModuleIdentifier],
+          ResolvedODR[ModuleIdentifier],
           ModuleToDefinedGVSummaries[ModuleIdentifier], OptLevel, Freestanding,
           TMBuilder, MllvmArgs,
           [&CacheLogOS](llvm::function_ref<void(raw_ostream & OS)> Log) {
@@ -2032,7 +2165,7 @@ void ThinLTOCodeGenerator::run() {
               });
           });
 
-          LLVMContext Context;
+          LLVMContext Context(&LibraryOptions);
           Context.setDiscardValueNames(LTODiscardValueNames);
           Context.enableDebugTypeODRUniquing();
           auto DiagFileOrErr = lto::setupLLVMOptimizationRemarks(
@@ -2109,24 +2242,29 @@ void ThinLTOCodeGenerator::run() {
         auto Start = std::chrono::steady_clock::now();
         auto CacheTimeout = DeterministicCheck
                                 ? std::chrono::milliseconds::max()
-                                : std::chrono::milliseconds(5000);
+                                : std::chrono::milliseconds(CacheTimeoutMs);
 
-        if (!HandledCacheReads.waitFor(CacheTimeout, AllModules)) {
-          // If we were unable to finish all cache reads in time, just request
-          // their cancellation (we already have all objects written) and don't
-          // bother writing to the cache (that would probably be even slower
-          // than reading form it).
-          GetCancelTok->requestCancellation();
-        } else {
+        // If we were unable to finish all cache reads in time, don't bother
+        // writing to the cache (that would probably be even slower than
+        // reading from it). We already have all objects written.
+        if (HandledCacheReads.waitFor(CacheTimeout, AllModules)) {
           auto Now = std::chrono::steady_clock::now();
           auto RemainingCacheTimeout = CacheTimeout - (Now - Start);
-          // If we finished all cache reads in time, request writes.
-          if (!HandledCacheWrites.waitFor(RemainingCacheTimeout, AllModules)) {
-            // If we were unable to finish all cache writes in time, request
-            // their cancellation. We don't want to hold up the link any longer.
-            PutCancelTok->requestCancellation();
-          }
+          // If we finished all cache reads in time, wait for the writes, but
+          // don't hold up the link any longer than that.
+          (void)HandledCacheWrites.waitFor(RemainingCacheTimeout, AllModules);
         }
+
+        // Cancel the outstanding cache requests and wait for the callbacks
+        // that are still running, which use the state destroyed below. Even
+        // when all requests were handled, a callback may still be running
+        // after counting itself as handled. Cancel the writes first, so that
+        // the running reads don't issue new ones.
+        PutCancelTok->requestCancellation();
+        GetCancelTok->requestCancellation();
+        // Also cancel the requests still in flight, which the destructor waits
+        // for.
+        CancelRequests->cancelAll();
 
         if (DeterministicCheck)
           for (int count : ModulesOrdering)
@@ -2214,7 +2352,7 @@ void ThinLTOCodeGenerator::run() {
           }
         }
 
-        LLVMContext Context;
+        LLVMContext Context(&LibraryOptions);
         Context.setDiscardValueNames(LTODiscardValueNames);
         Context.enableDebugTypeODRUniquing();
         auto DiagFileOrErr = lto::setupLLVMOptimizationRemarks(

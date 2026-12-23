@@ -16,6 +16,8 @@
 // RUN:   -optimize-args=canonicalize-macros > %t/deps_cas.db
 // RUN: cat %t/deps_cas.db | FileCheck %s --check-prefixes=CAS
 
+// XFAIL: system-zos
+
 // Verify that there are only two variants and that the expected merges have
 // happened.
 
@@ -30,6 +32,8 @@
 // CHECK-NOT:          "K"
 // CHECK:            ],
 // CHECK-NEXT:       "context-hash": "{{.*}}",
+// CHECK-NEXT:       "directory-deps": [
+// CHECK:            ],
 // CHECK-NEXT:       "file-deps": [
 // CHECK:            ],
 // CHECK-NEXT:       "link-libraries": [],
@@ -45,6 +49,8 @@
 // CHECK:              "K"
 // CHECK:            ],
 // CHECK-NEXT:       "context-hash": "{{.*}}",
+// CHECK-NEXT:       "directory-deps": [
+// CHECK:            ],
 // CHECK-NEXT:       "file-deps": [
 // CHECK:            ],
 // CHECK-NEXT:       "link-libraries": [],
@@ -67,6 +73,8 @@
 // CAS-NEXT:       "command-line": [
 // CAS:            ],
 // CAS-NEXT:       "context-hash": "{{.*}}",
+// CAS-NEXT:       "directory-deps": [
+// CAS:            ],
 // CAS-NEXT:       "file-deps": [
 // CAS:            ],
 // CAS-NEXT:       "link-libraries": [],
@@ -80,6 +88,8 @@
 // CAS-NEXT:       "command-line": [
 // CAS:            ],
 // CAS-NEXT:       "context-hash": "{{.*}}",
+// CAS-NEXT:       "directory-deps": [
+// CAS:            ],
 // CAS-NEXT:       "file-deps": [
 // CAS:            ],
 // CAS-NEXT:       "link-libraries": [],

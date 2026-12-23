@@ -138,18 +138,15 @@ public:
   bool SupportsLanguage(lldb::LanguageType language) override;
   Status IsCompatible() override;
 
-  plugin::dwarf::DWARFASTParser *GetDWARFParser() override;
-  npdb::PdbAstBuilder *GetNativePDBParser() override;
 
   // CompilerDecl functions
-  ConstString DeclGetName(void *opaque_decl) override {
-    return ConstString("");
-  }
+  std::string DeclGetName(void *opaque_decl) override { return {}; }
 
   // CompilerDeclContext functions
   std::vector<CompilerDecl>
-  DeclContextFindDeclByName(void *opaque_decl_ctx, ConstString name,
-                            const bool ignore_imported_decls) override {
+  DeclContextFindDeclByName(void *opaque_decl_ctx, llvm::StringRef name,
+                            const bool ignore_imported_decls,
+                            CompilerContextKind kinds) override {
     return {};
   }
 
@@ -172,6 +169,11 @@ public:
 
   Module *GetModule() const { return m_module; }
 
+  /// Returns whether C++ interoperability is enabled for the Swift code in
+  /// this type system's module, as configured by the
+  /// symbols.swift-enable-cxx-interop setting.
+  bool IsSwiftCxxInteropEnabled();
+
   /// Return a key for the SwiftASTContext map. If there is debug info it's the
   /// name of the owning Swift module for a function.
   static const char *DeriveKeyFor(const SymbolContext &sc);
@@ -186,6 +188,8 @@ public:
                    CompilerType *element_type, uint64_t *size,
                    bool *is_incomplete) override;
   bool IsAggregateType(lldb::opaque_compiler_type_t type) override;
+  uint32_t IsHomogeneousAggregate(lldb::opaque_compiler_type_t type,
+                                  CompilerType *base_type_ptr) override;
   bool IsDefined(lldb::opaque_compiler_type_t type) override;
   bool IsFunctionType(lldb::opaque_compiler_type_t type) override;
   size_t
@@ -202,11 +206,11 @@ public:
   // AST related queries
   uint32_t GetPointerByteSize() override;
   // Accessors
-  ConstString GetTypeName(lldb::opaque_compiler_type_t type,
+  std::string GetTypeName(lldb::opaque_compiler_type_t type,
                           bool BaseOnly) override;
-  ConstString GetDisplayTypeName(lldb::opaque_compiler_type_t type,
+  std::string GetDisplayTypeName(lldb::opaque_compiler_type_t type,
                                  const SymbolContext *sc) override;
-  ConstString GetMangledTypeName(lldb::opaque_compiler_type_t type) override;
+  std::string GetMangledTypeName(lldb::opaque_compiler_type_t type) override;
   uint32_t GetTypeInfo(lldb::opaque_compiler_type_t type,
                        CompilerType *pointee_or_element_clang_type) override;
   lldb::TypeClass GetTypeClass(lldb::opaque_compiler_type_t type) override;
@@ -238,6 +242,9 @@ public:
   /// Get a function type that returns nothing and take no parameters.
   CompilerType GetVoidFunctionType(swift::Mangle::ManglingFlavor flavor);
 
+  /// Get the type of the function that the symbol \p mangled_name mangles.
+  CompilerType GetFunctionTypeFromMangledSymbol(llvm::StringRef mangled_name);
+
   CompilerType GetBasicTypeFromAST(lldb::BasicType basic_type) override;
   // Exploring the type
   llvm::Expected<uint64_t>
@@ -257,14 +264,11 @@ public:
                                std::string &name, uint64_t *bit_offset_ptr,
                                uint32_t *bitfield_bit_size_ptr,
                                bool *is_bitfield_ptr) override;
-  llvm::Expected<CompilerType> GetChildCompilerTypeAtIndex(
-      lldb::opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
-      bool transparent_pointers, bool omit_empty_base_classes,
-      bool ignore_array_bounds, std::string &child_name,
-      uint32_t &child_byte_size, int32_t &child_byte_offset,
-      uint32_t &child_bitfield_bit_size, uint32_t &child_bitfield_bit_offset,
-      bool &child_is_base_class, bool &child_is_deref_of_parent,
-      ValueObject *valobj, uint64_t &language_flags) override;
+  llvm::Expected<ChildTypeInfo>
+  GetChildAtIndex(lldb::opaque_compiler_type_t type, ExecutionContext *exe_ctx,
+                  size_t idx, bool transparent_pointers,
+                  bool omit_empty_base_classes, bool ignore_array_bounds,
+                  ValueObject *valobj) override;
   size_t
   GetIndexOfChildMemberWithName(lldb::opaque_compiler_type_t type,
                                 llvm::StringRef name, ExecutionContext *exe_ctx,
@@ -340,14 +344,29 @@ public:
   lldb::TypeSP GetCachedType(ConstString mangled);
   lldb::TypeSP GetCachedType(lldb::opaque_compiler_type_t type);
   void SetCachedType(ConstString mangled, const lldb::TypeSP &type_sp);
-  bool IsMarkerProtocol(ConstString mangled_name);
-  /// Remove marker protocols from a protocol list in a demangle tree.
+  /// \return the payload of the type \p mangled_name has in the debug info,
+  /// whether or not its DWARF has been parsed yet.
+  TypePayloadSwift GetDebugInfoPayload(ConstString mangled_name);
+  /// \return whether the debug info marks the Clang-imported type
+  /// \p mangled_name as having reference semantics.
+  bool IsForeignReferenceType(ConstString mangled_name);
+  bool IsForeignReferenceType(lldb::opaque_compiler_type_t type) override;
+  bool IsCFType(lldb::opaque_compiler_type_t type) override;
+  /// Remove the marker protocols from every existential in \p node.
   /// Marker protocols are compile-time concepts only and the reflection
-  /// context does not expect them as input. Note: this mutates \p node
-  /// in place.
-  llvm::Expected<swift::Demangle::NodePointer> RemoveMarkerProtocols(
-      swift::Demangle::Demangler &dem, swift::Demangle::NodePointer node,
-      swift::Mangle::ManglingFlavor flavor, ExecutionContext &exe_ctx);
+  /// context does not expect them as input. An existential that loses a
+  /// class-bound marker protocol stays class-bound.
+  ///
+  /// \param collapse_superclass_existentials Whether an existential left with
+  /// only a superclass becomes that class. Projecting an existential value
+  /// needs an existential type, so only field types can be collapsed.
+  ///
+  /// \return a rewritten copy of \p node, which is left unchanged.
+  swift::Demangle::NodePointer
+  RemoveMarkerProtocols(swift::Demangle::Demangler &dem,
+                        swift::Demangle::NodePointer node,
+                        swift::Mangle::ManglingFlavor flavor,
+                        bool collapse_superclass_existentials = false);
   bool IsImportedType(lldb::opaque_compiler_type_t type,
                       CompilerType *original_type) override;
   /// Determine whether this is a builtin SIMD type.
@@ -398,13 +417,17 @@ public:
   /// module").
   static bool IsBuiltinType(CompilerType type);
 
+  /// Returns true if the compiler type is Builtin.BridgeObject.
+  static bool IsBridgeObject(CompilerType type);
+
   /// Creates a GenericTypeParamType with the desired depth and index.
   CompilerType
   CreateGenericTypeParamType(unsigned int depth, unsigned int index,
                              swift::Mangle::ManglingFlavor flavor) override;
 
   /// Create a __C imported struct type.
-  CompilerType CreateClangStructType(llvm::StringRef name);
+  CompilerType CreateClangStructType(llvm::StringRef name,
+                                     swift::Mangle::ManglingFlavor flavor);
 
   /// Builds a bound generic struct demangle tree with the name, module name,
   /// and the struct's elements.
@@ -510,6 +533,11 @@ public:
                   llvm::ArrayRef<CompilerContext> decl_context,
                   bool ignore_modules, SymbolContext sc = {});
 
+  /// Search the debug info for the Swift type with the specified mangled
+  /// name. Unlike FindTypeInModule(), for a Clang-imported type this finds
+  /// the Swift type that wraps it.
+  virtual lldb::TypeSP LookupSwiftType(ConstString mangled_name);
+
   /// Attempts to convert a Clang type into a Swift type.
   /// For example, int is converted to Int32.
   CompilerType
@@ -520,7 +548,7 @@ public:
   /// module. If exe_scope is provided and this is a scratch
   /// typesystem, returns the per-module descriptor finder instead
   /// (which has access to the SymbolFileDWARF).
-  swift::reflection::DescriptorFinder *
+  virtual swift::reflection::DescriptorFinder *
   GetDescriptorFinder(ExecutionContextScope *exe_scope = nullptr);
 
   /// Lookup a type in the debug info.
@@ -531,9 +559,10 @@ public:
   /// context, which some of the special stdlib builtins do not have.
   lldb::TypeSP FindBuiltinTypeInModule(ConstString mangled_name);
 
-  /// Desugar a CompilerType and resolve type aliases by looking up
-  /// their types in the debug info.
-  CompilerType Canonicalize(CompilerType type);
+  /// Desugar \p type and resolve its type aliases into the form the
+  /// swift::reflection TypeRefBuilder expects, that is, with
+  /// Clang-imported type aliases unresolved and without marker protocols.
+  CompilerType CanonicalizeForTypeRefBuilder(CompilerType type);
 
   /// Determine if this type contains a type from a module that looks
   /// like it was JIT-compiled by LLDB.
@@ -560,10 +589,12 @@ protected:
   void DiagnoseSwiftASTContextFallback(const char *func_name,
                                        lldb::opaque_compiler_type_t type);
 
-  /// Looks for the type using the provided compiler context.
+  /// Looks for the type using the provided compiler context. If several types
+  /// match the context, prefers the one named \p mangled_name.
   lldb::TypeSP FindTypeInModule(std::vector<CompilerContext> context,
                                 lldb_private::Module *M,
-                                swift::Mangle::ManglingFlavor flavor);
+                                swift::Mangle::ManglingFlavor flavor,
+                                ConstString mangled_name);
 
   /// Helper that creates an AST type from \p type.
   ///
@@ -596,19 +627,29 @@ protected:
                                  lldb::opaque_compiler_type_t type,
                                  const ExecutionContext *exe_ctx = nullptr);
 
+  /// Desugar a CompilerType and resolve type aliases by looking up
+  /// their types in the debug info.
+  CompilerType Canonicalize(CompilerType type,
+                            bool preserve_clang_type_aliases = false);
+
   /// Desugar to this node and if it is a type alias resolve it by
   /// looking up its type in the debug info.
+  ///
+  /// CanonicalizeForTypeRefBuilder() documents \p
+  /// preserve_clang_type_aliases.
   swift::Demangle::NodePointer
   Canonicalize(swift::Demangle::Demangler &dem,
                swift::Demangle::NodePointer node,
-               swift::Mangle::ManglingFlavor flavor);
+               swift::Mangle::ManglingFlavor flavor,
+               bool preserve_clang_type_aliases = false);
 
   /// Iteratively desugar and resolve all type aliases in \p node by
   /// looking up their types in the debug info.
   swift::Demangle::NodePointer
   GetCanonicalNode(swift::Demangle::Demangler &dem,
                    swift::Demangle::NodePointer node,
-                   swift::Mangle::ManglingFlavor flavor);
+                   swift::Mangle::ManglingFlavor flavor,
+                   bool preserve_clang_type_aliases = false);
 
   /// If \p node is a Struct/Class/Typedef in the __C module, return a
   /// Swiftified node by looking up the name in the corresponding APINotes and
@@ -642,6 +683,17 @@ protected:
                          llvm::ArrayRef<CompilerContext> decl_context,
                          bool ignore_modules);
 
+  struct ResolvedTypeAlias {
+    /// The Swift type the alias resolves to.
+    swift::Demangle::NodePointer swift_type = nullptr;
+    /// The Clang type the alias resolves to, if it is a Clang typedef.
+    CompilerType clang_type;
+    /// Whether the Swift debug info marks the alias as a CF type. Swift
+    /// imports CF types as classes, while their Clang type is a pointer to a
+    /// struct. Never set when resolving with \c prefer_clang_types.
+    bool is_cf_type = false;
+  };
+
   /// Resolve a type alias node and return a demangle tree for the
   /// resolved type. If the type alias resolves to a Clang type, return
   /// a Clang CompilerType.
@@ -649,11 +701,10 @@ protected:
   /// \param prefer_clang_types if this is true, type aliases in the
   ///                           __C module are resolved as Clang types.
   ///
-  std::pair<swift::Demangle::NodePointer, CompilerType>
-  ResolveTypeAlias(swift::Demangle::Demangler &dem,
-                   swift::Demangle::NodePointer node,
-                   swift::Mangle::ManglingFlavor flavor,
-                   bool prefer_clang_types = false);
+  ResolvedTypeAlias ResolveTypeAlias(swift::Demangle::Demangler &dem,
+                                     swift::Demangle::NodePointer node,
+                                     swift::Mangle::ManglingFlavor flavor,
+                                     bool prefer_clang_types = false);
 
   uint32_t CollectTypeInfo(swift::Demangle::Demangler &dem,
                            swift::Demangle::NodePointer node,
@@ -703,8 +754,6 @@ protected:
   mutable std::unique_ptr<SwiftDWARFImporterForClangTypes>
       m_dwarf_importer_for_clang_types_up;
   mutable std::unique_ptr<ClangNameImporter> m_name_importer_up;
-  std::unique_ptr<plugin::dwarf::DWARFASTParser> m_dwarf_ast_parser_up;
-  std::unique_ptr<npdb::PdbAstBuilder> m_pdb_ast_parser_up;
 
   /// The APINotesManager responsible for each Clang module.
   llvm::DenseMap<clang::Module *,
@@ -716,6 +765,16 @@ protected:
 
   /// A cache of Clang types that this TypeSystem mapped into Swift.
   ThreadSafeDenseMap<const char *, CompilerType> m_imported_type_map;
+
+  /// Results of IsForeignReferenceType(), including negative ones.
+  ThreadSafeDenseMap<const char *, bool> m_foreign_reference_type_map;
+
+  /// Results of GetDebugInfoPayload() for types that weren't in the DWARF
+  /// type cache, including types it didn't find.
+  ThreadSafeDenseMap<const char *, Type::Payload> m_debug_info_payload_map;
+
+  /// The cached result of IsSwiftCxxInteropEnabled().
+  LazyBool m_is_swift_cxx_interop_enabled = eLazyBoolCalculate;
 };
 
 /// This one owns a SwiftASTContextForExpressions.
@@ -753,7 +812,7 @@ public:
   }
   lldb::TargetWP GetTargetWP() const override { return m_target_wp; }
 
-  void ModulesDidLoad(ModuleList &module_list);
+  void ModulesDidLoad(ModuleList &module_list) override;
 
   /// Forwards to SwiftASTContext.
   UserExpression *GetUserExpression(llvm::StringRef expr,
@@ -774,6 +833,9 @@ public:
                                llvm::ArrayRef<CompilerContext> decl_context,
                                bool ignore_modules,
                                SymbolContext sc = {}) override;
+  /// Performs a target-wide search, because the type may come from a mangled
+  /// name that is not bound to any module.
+  lldb::TypeSP LookupSwiftType(ConstString mangled_name) override;
   /// Import type into this typesystem and register it in the fallback
   /// sidetable.
   CompilerType ImportType(CompilerType type, ExecutionContextRef exe_ctx);

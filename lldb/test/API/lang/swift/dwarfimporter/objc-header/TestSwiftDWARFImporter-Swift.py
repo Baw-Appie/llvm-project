@@ -6,6 +6,7 @@ import os
 
 
 class TestSwiftDWARFImporter_Swift(lldbtest.TestBase):
+    SHARED_BUILD_TESTCASE = False
 
     mydir = lldbtest.TestBase.compute_mydir(__file__)
 
@@ -24,8 +25,8 @@ class TestSwiftDWARFImporter_Swift(lldbtest.TestBase):
         shutil.rmtree(include)
 
     @requireNotEmbeddedSwift # embedded Swift disables ObjC interop, so this test's Foundation import does not compile
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         self.build()
         dylib = self.getBuildArtifact('libLibrary.dylib')

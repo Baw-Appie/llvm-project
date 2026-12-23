@@ -76,6 +76,7 @@ function(add_clang_unittest test_name)
 endfunction()
 
 add_subdirectory(Basic)
+add_subdirectory(APINotes)
 add_subdirectory(CAS)
 add_subdirectory(Lex)
 add_subdirectory(Parse)
@@ -111,7 +112,7 @@ add_subdirectory(Support)
 if (CLANG_ENABLE_CIR)
   add_subdirectory(CIR)
 endif()
-add_subdirectory(offload-arch)
+add_subdirectory(tools)
 
 # If we're doing a single merged clang unit test binary, add that target after
 # all the previous subdirectories have been processed.

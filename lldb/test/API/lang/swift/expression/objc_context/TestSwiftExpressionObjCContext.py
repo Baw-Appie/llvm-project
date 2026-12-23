@@ -18,8 +18,8 @@ import os
 
 class TestSwiftExpressionObjCContext(TestBase):
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         self.build()
 

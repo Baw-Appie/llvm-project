@@ -6,9 +6,9 @@ import lldbsuite.test.lldbutil as lldbutil
 
 class TestCase(TestBase):
 
-    @swiftTest
+    @swiftClangImporterTest
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
+    @requireSwiftObjCInterop
     def test(self):
         """Test that a Swift array of ObjC items prints correctly."""
 

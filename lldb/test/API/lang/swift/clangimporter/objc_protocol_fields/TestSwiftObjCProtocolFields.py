@@ -6,8 +6,8 @@ import lldbsuite.test.lldbutil as lldbutil
 class TestSwiftObjCBaseClassMemberLookup(TestBase):
     NO_DEBUG_INFO_TESTCASE = True
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         """Test accessing a static member from a member function"""
         self.build()

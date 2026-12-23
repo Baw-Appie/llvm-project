@@ -47,6 +47,9 @@ __attribute__((deprecated))
 CLANG_ENABLED_AVAILABILITY_DOMAIN(deprecated_feature2);
 #endif
 
+// A domain name doesn't name a declaration, so it stays available for other uses.
+int g13 = feature1; // expected-error {{use of undeclared identifier 'feature1'}}
+
 #pragma clang attribute push (__attribute__((availability(domain:feature1, AVAIL))), apply_to=any(function))
 void func12(void);
 #pragma clang attribute pop
@@ -272,6 +275,9 @@ void test0(void) {
   // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-2]]:3-[[@LINE-2]]:3}:"if (__builtin_available(domain:feature1)) {"
   // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-3]]:12-[[@LINE-3]]:12}:"} else {}"
 
+  if (__builtin_available(domain:nonexistent)) // expected-error {{cannot find definition of feature attribute 'nonexistent'}}
+    ;
+
   if (__builtin_available(domain:feature1, domain:feature2)) // expected-error {{cannot pass a domain argument along with other arguments}}
     ;
 
@@ -377,11 +383,10 @@ void test3(void) {
 
 void test4(struct S0 *s0) { // expected-error {{cannot use 'S0' because feature 'feature1' is unavailable in this context}}
   // expected-note@-1 {{annotate 'test4' with the 'feature1' domain availability attribute to silence this error}}
-  g11.i0 = 0; // expected-error {{cannot use 'g11' because feature 'feature1' is unavailable in this context}} expected-error {{cannot use 'i0' because feature 'feature1' is unavailable in this context}}
+  g11.i0 = 0; // expected-error {{cannot use 'g11' because feature 'feature1' is unavailable in this context}}
   // expected-note@-1 {{enclose 'g11' in a __builtin_available}}
-  // expected-note@-2 {{enclose 'i0' in a __builtin_available}}
-  // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-3]]:3-[[@LINE-3]]:3}:"if (__builtin_available(domain:feature1)) {"
-  // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-4]]:14-[[@LINE-4]]:14}:"} else {}"
+  // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-2]]:3-[[@LINE-2]]:3}:"if (__builtin_available(domain:feature1)) {"
+  // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE-3]]:14-[[@LINE-3]]:14}:"} else {}"
 }
 
 void test5(int c) {
@@ -568,4 +573,35 @@ void test_fixit1(void) {
   // CHECK: fix-it:"{{.*}}feature-availability.c":{[[@LINE+2]]:12-[[@LINE+2]]:12}:"} else {}"
   int i2 = i1;
   (void)i2;
+}
+
+// A domain availability check can only be used as the condition of an 'if'
+// statement.
+int g_domain_check = __builtin_available(domain:feature1);
+// expected-error@-1 {{__builtin_available with a domain can only be used as the condition of an 'if' statement}}
+
+int test_domain_check_not_condition(int x) {
+  int b = __builtin_available(domain:feature1);
+  // expected-error@-1 {{__builtin_available with a domain can only be used as the condition of an 'if' statement}}
+  int c = __builtin_available(domain:feature1) ? 1 : 2;
+  // expected-error@-1 {{__builtin_available with a domain can only be used as the condition of an 'if' statement}}
+  if (x && __builtin_available(domain:feature1))
+    // expected-error@-1 {{__builtin_available with a domain can only be used as the condition of an 'if' statement}}
+    return 1;
+  if (!__builtin_available(domain:feature1))
+    return 2;
+  void (^blk)(void) = ^{
+    if (__builtin_available(domain:feature1))
+      return;
+  };
+  return b + c;
+}
+
+// Members of a struct annotated with a disabled domain must not be dropped
+// from the record layout (this used to crash in constant evaluation).
+struct __attribute__((availability(domain:feature2, AVAIL))) SDisabled { int value; };
+
+__attribute__((availability(domain:feature2, AVAIL)))
+int test_disabled_domain_struct_member(struct SDisabled l) {
+  return l.value + 1;
 }

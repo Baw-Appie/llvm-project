@@ -6,8 +6,8 @@ import lldbsuite.test.lldbutil as lldbutil
 class TestSwiftPOObjC(TestBase):
     @requireNotEmbeddedSwift
     #NO_DEBUG_INFO_TESTCASE = True
-    @skipUnlessDarwin
-    @swiftTest
+    @requireSwiftObjCInterop
+    @swiftClangImporterTest
     def test(self):
         """Test running po on a Swift object from Objective-C. This
         should initialize a generic SwiftASTContext with no parsing of

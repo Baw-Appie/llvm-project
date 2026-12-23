@@ -65,8 +65,8 @@ class TestSwiftPlaygrounds(TestBase):
         return triple
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireDarwin
+    @swiftClangImporterTest
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipIf(debug_info=decorators.no_match("dsym"))
     def test_force_target(self):
@@ -75,8 +75,8 @@ class TestSwiftPlaygrounds(TestBase):
         self.do_basic_test(True)
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireDarwin
+    @swiftClangImporterTest
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipIf(debug_info=decorators.no_match("dsym"))
     def test_no_force_target(self):
@@ -85,8 +85,8 @@ class TestSwiftPlaygrounds(TestBase):
         self.do_basic_test(False)
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireDarwin
+    @swiftClangImporterTest
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipIf(debug_info=decorators.no_match("dsym"))
     @skipIf(macos_version=["<", "12"])
@@ -96,7 +96,27 @@ class TestSwiftPlaygrounds(TestBase):
         self.do_concurrency_test()
 
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
+    @requireDarwin
+    @swiftClangImporterTest
+    @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
+    @skipIf(debug_info=decorators.no_match("dsym"))
+    def test_uncaught_error(self):
+        """Test that an uncaught error becomes the playground's result"""
+        self.launch(True)
+        self.do_uncaught_error_test()
+
+    @requireNotEmbeddedSwift
+    @requireDarwin
+    @swiftClangImporterTest
+    @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
+    @skipIf(debug_info=decorators.no_match("dsym"))
+    def test_uncaught_error(self):
+        """Test that an uncaught error becomes the playground's result"""
+        self.launch(True)
+        self.do_uncaught_error_test()
+
+    @requireNotEmbeddedSwift
+    @requireDarwin
     @swiftTest
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
     @skipIf(debug_info=decorators.no_match("dsym"))
@@ -195,6 +215,23 @@ class TestSwiftPlaygrounds(TestBase):
     def do_concurrency_test(self):
         playground_output = self.execute_code('Concurrency.swift')
         self.assertIn("=\\'23\\'", playground_output)
+
+    def do_uncaught_error_test(self):
+        with open('UncaughtError.swift', 'r') as contents_file:
+            contents = contents_file.read()
+
+        options = lldb.SBExpressionOptions()
+        options.SetLanguage(lldb.eLanguageTypeSwift)
+        options.SetPlaygroundTransformEnabled()
+        res = self.frame().EvaluateExpression(contents, options)
+
+        # The error becomes the result, and the process survives it.
+        self.assertSuccess(res.GetError())
+        self.assertState(self.process().GetState(), lldb.eStateStopped)
+        self.assertTrue(res.GetName().startswith("$E"), res.GetName())
+        lldbutil.check_variable(
+            self, res, use_dynamic=True, value="SomethingWentWrong"
+        )
 
     def do_import_test(self):
         # Test importing a library that adds new Clang options.

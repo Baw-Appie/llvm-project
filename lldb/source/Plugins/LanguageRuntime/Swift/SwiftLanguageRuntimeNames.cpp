@@ -30,8 +30,9 @@
 #include "swift/Demangling/Demangler.h"
 
 #include "Plugins/Language/Swift/SwiftMangled.h"
-#include "Plugins/Process/Utility/RegisterContext_x86.h"
+#include "Register/Arch/RegisterContext_x86.h"
 #include "Utility/ARM64_DWARF_Registers.h"
+#include "Utility/WasmVirtualRegisters.h"
 #include "swift/Demangling/ManglingFlavor.h"
 #include "llvm/ADT/SmallSet.h"
 
@@ -89,6 +90,10 @@ static bool IsSwiftAsyncFunctionSymbol(swift::Demangle::NodePointer node) {
     return false;
   if (hasChild(node, Node::Kind::AsyncSuspendResumePartialFunction))
     return false;
+
+  // async_Main has no function type to carry an async annotation.
+  if (hasChild(node, Node::Kind::AsyncMainEntryPoint))
+    return true;
 
   // Peel off a ProtocolWitness node. If it exists, there will be a single
   // instance, before Static nodes.
@@ -214,6 +219,14 @@ SwiftLanguageRuntime::AreFuncletsOfSameAsyncFunction(
   if (!IsAnySwiftAsyncFunctionSymbol(node1) ||
       !IsAnySwiftAsyncFunctionSymbol(node2))
     return FuncletComparisonResult::NotBothFunclets;
+
+  // async_Main has no Function node to compare.
+  bool is_async_main1 = hasChild(node1, Node::Kind::AsyncMainEntryPoint);
+  bool is_async_main2 = hasChild(node2, Node::Kind::AsyncMainEntryPoint);
+  if (is_async_main1 || is_async_main2)
+    return is_async_main1 && is_async_main2
+               ? FuncletComparisonResult::SameAsyncFunction
+               : FuncletComparisonResult::DifferentAsyncFunctions;
 
   // Peel off ProtocolWitnes/Static nodes, in this order.
   for (auto wrapper : {Node::Kind::ProtocolWitness, Node::Kind::Static}) {
@@ -380,6 +393,17 @@ static ThunkAction GetThunkAction(ThunkKind kind) {
   }
 }
 
+static unsigned GetResumeFunctionRegNo(Thread &thread, RegisterContext &reg_ctx,
+                                       unsigned resume_fn_generic_regnum) {
+  // WebAssembly has no registers, and passes the async context in local 0, so
+  // argument N is in local N.
+  if (thread.CalculateTarget()->GetArchitecture().GetTriple().isWasm())
+    return GetWasmRegister(eWasmTagLocal, resume_fn_generic_regnum -
+                                              LLDB_REGNUM_GENERIC_ARG1 + 1);
+  return reg_ctx.ConvertRegisterKindToRegisterNumber(
+      RegisterKind::eRegisterKindGeneric, resume_fn_generic_regnum);
+}
+
 /// Given a thread that is stopped at the start of swift_task_switch, create a
 /// thread plan that runs to the address of the resume function.
 static ThreadPlanSP
@@ -387,8 +411,8 @@ CreateRunThroughTaskSwitchThreadPlan(Thread &thread,
                                      unsigned resume_fn_generic_regnum) {
   RegisterContextSP reg_ctx =
       thread.GetStackFrameAtIndex(0)->GetRegisterContext();
-  unsigned resume_fn_reg = reg_ctx->ConvertRegisterKindToRegisterNumber(
-      RegisterKind::eRegisterKindGeneric, resume_fn_generic_regnum);
+  unsigned resume_fn_reg =
+      GetResumeFunctionRegNo(thread, *reg_ctx, resume_fn_generic_regnum);
   uint64_t resume_fn_ptr = reg_ctx->ReadRegisterAsUnsigned(resume_fn_reg, 0);
   if (!resume_fn_ptr)
     return {};
@@ -477,7 +501,7 @@ static std::string FindClassName(StringRef symbol_name,
 static ThreadPlanSP
 CreateThreadPlanRunToSCInList(Thread &thread, const SymbolContextList &sc_list,
                               bool stop_others) {
-  std::vector<addr_t> load_addresses;
+  std::vector<ProcessAddress> load_addresses;
   Target &target = thread.GetProcess()->GetTarget();
   for (const SymbolContext &sc : sc_list) {
     const Symbol *ctor_symbol = sc.symbol;
@@ -505,6 +529,15 @@ static ThreadPlanSP CreateRunToAddressPlan(StringRef target_func,
   return CreateThreadPlanRunToSCInList(thread, sc_list, stop_others);
 }
 
+static lldb::addr_t GetSymbolStart(Thread &thread, Symbol &symbol) {
+  Address symbol_start = symbol.GetAddress();
+  // ObjectFileWasm records the local declarations, which are not instructions,
+  // as the prologue.
+  if (thread.CalculateTarget()->GetArchitecture().GetTriple().isWasm())
+    symbol_start.Slide(symbol.GetPrologueByteSize());
+  return symbol_start.GetLoadAddress(&thread.GetProcess()->GetTarget());
+}
+
 static lldb::ThreadPlanSP GetStepThroughTrampolinePlan(Thread &thread,
                                                        bool stop_others) {
   // Here are the trampolines we have at present.
@@ -528,8 +561,7 @@ static lldb::ThreadPlanSP GetStepThroughTrampolinePlan(Thread &thread,
 
   // Only do this if you are at the beginning of the thunk function:
   lldb::addr_t cur_addr = thread.GetRegisterContext()->GetPC();
-  lldb::addr_t symbol_addr =
-      symbol->GetAddress().GetLoadAddress(&thread.GetProcess()->GetTarget());
+  lldb::addr_t symbol_addr = GetSymbolStart(thread, *symbol);
 
   if (symbol_addr != cur_addr)
     return nullptr;
@@ -741,6 +773,135 @@ bool SwiftLanguageRuntime::IsSwiftMangledName(llvm::StringRef name) {
   return swift::Demangle::isSwiftSymbol(name);
 }
 
+/// The demangle options for rendering a Swift type name for display to a user.
+static swift::Demangle::DemangleOptions GetDisplayTypeNameDemangleOptions() {
+  auto options =
+      swift::Demangle::DemangleOptions::SimplifiedUIDemangleOptions();
+  options.DisplayStdlibModule = false;
+  options.DisplayObjCModule = false;
+  options.QualifyEntities = true;
+  options.DisplayModuleNames = true;
+  options.DisplayLocalNameContexts = false;
+  options.DisplayDebuggerGeneratedModule = false;
+  options.ShowFunctionArgumentTypes = true;
+  options.ShowClosureSignature = false;
+  return options;
+}
+
+/// Collects the archetypes from the monomorphized generic function's mangled
+/// name.
+static void GetGenericParameterNamesFromSpecialization(
+    llvm::StringRef mangled_name,
+    llvm::DenseMap<SwiftLanguageRuntime::ArchetypePath, llvm::StringRef>
+        &dict) {
+  using namespace swift::Demangle;
+  Log *log = GetLog(LLDBLog::Types);
+  if (mangled_name.empty())
+    return;
+
+  Context ctx;
+  NodePointer global =
+      SwiftLanguageRuntime::DemangleSymbolAsNode(mangled_name, ctx);
+  if (!global || global->getKind() != Node::Kind::Global)
+    return;
+
+  // A specialization is mangled as the specialized entity followed by a
+  // specialization node that holds the substitutions, so both are children of
+  // the Global node.
+  // kind=Global
+  //   kind=GenericSpecialization
+  //     kind=SpecializationPassID, index=5
+  //     kind=GenericSpecializationParam
+  //       kind=Type → kind=Structure { Module "Swift", Identifier "String" }
+  //     kind=GenericSpecializationParam
+  //       kind=Type → kind=Structure { Module "Swift", Identifier "Int" }
+  //   kind=Function
+  //     kind=Module, text="m2"
+  //     kind=Identifier, text="g"
+  //     kind=LabelList
+  //       kind=Type → DependentGenericType
+  //         DependentGenericSignature → DependentGenericParamCount, index=2
+  //           Type → FunctionType → ArgumentTuple → Type →
+  //           BoundGenericStructure Type → Structure { Module "m2", Identifier
+  //           "Pair" } TypeList
+  //             Type → DependentGenericParamType { Index 0, Index 0 }   ← A
+  //             Type → DependentGenericParamType { Index 0, Index 1 }   ← B
+  NodePointer specialization = nullptr;
+  NodePointer entity = nullptr;
+  for (NodePointer child : *global) {
+    switch (child->getKind()) {
+    case Node::Kind::GenericSpecialization:
+    case Node::Kind::GenericSpecializationNotReAbstracted:
+    case Node::Kind::GenericSpecializationInResilienceDomain:
+      if (specialization) {
+        LLDB_LOG(log,
+                 "[GenericParamsFromSpecialization] {0}: more than one "
+                 "specialization node",
+                 mangled_name);
+        return;
+      }
+      specialization = child;
+      break;
+    default:
+      if (entity) {
+        LLDB_LOG(log,
+                 "[GenericParamsFromSpecialization] {0}: more than one entity "
+                 "node",
+                 mangled_name);
+        return;
+      }
+      entity = child;
+      break;
+    }
+  }
+  if (!specialization || !entity)
+    return;
+
+  llvm::SmallVector<NodePointer, 4> substitutions;
+  for (NodePointer child : *specialization)
+    if (child->getKind() == Node::Kind::GenericSpecializationParam) {
+      if (!child->hasChildren()) {
+        LLDB_LOG(log,
+                 "[GenericParamsFromSpecialization] {0}: substitution {1} has "
+                 "no type child",
+                 mangled_name, substitutions.size());
+        return;
+      }
+      substitutions.push_back(child->getFirstChild());
+    }
+  if (substitutions.empty()) {
+    LLDB_LOG(log,
+             "[GenericParamsFromSpecialization] {0}: specialization node "
+             "carries no substitutions",
+             mangled_name);
+    return;
+  }
+
+  // Build the depth/index-sorted list of the entity's generic parameters.
+  std::map<std::pair<unsigned, unsigned>, unsigned> param_idx;
+  SwiftLanguageRuntime::ForEachGenericParameter(
+      entity,
+      [&](unsigned depth, unsigned index) { param_idx[{depth, index}] = 0; });
+  if (param_idx.size() != substitutions.size()) {
+    LLDB_LOG(log,
+             "[GenericParamsFromSpecialization] {0}: entity mentions {1} "
+             "generic parameters but the signature has {2} substitutions.",
+             mangled_name, param_idx.size(), substitutions.size());
+    return;
+  }
+
+  DemangleOptions options = GetDisplayTypeNameDemangleOptions();
+
+  unsigned i = 0;
+  for (auto &param : param_idx) {
+    std::string name = nodeToString(substitutions[i++], options);
+    if (name.empty()) {
+      continue;
+    }
+    dict.insert({param.first, ConstString(name).GetStringRef()});
+  }
+}
+
 void SwiftLanguageRuntime::GetGenericParameterNamesForFunction(
     const SymbolContext &const_sc, const ExecutionContext *exe_ctx,
     swift::Mangle::ManglingFlavor flavor,
@@ -766,7 +927,7 @@ void SwiftLanguageRuntime::GetGenericParameterNamesForFunction(
 
   for (unsigned i = 0; i < var_list->GetSize(); ++i) {
     VariableSP var_sp = var_list->GetVariableAtIndex(i);
-    llvm::StringRef name = var_sp->GetName().GetStringRef();
+    llvm::StringRef name = var_sp->GetName();
     if (!name.consume_front(g_dollar_tau_underscore))
       continue;
 
@@ -814,7 +975,7 @@ void SwiftLanguageRuntime::GetGenericParameterNamesForFunction(
         break;
       }
 
-      type_name = bound_type_or_err->GetDisplayTypeName();
+      type_name = ConstString(bound_type_or_err->GetDisplayTypeName());
       break;
     }
 
@@ -823,10 +984,17 @@ void SwiftLanguageRuntime::GetGenericParameterNamesForFunction(
       Type *archetype = var_sp->GetType();
       if (!archetype)
         continue;
-      type_name = archetype->GetName();
+      type_name = ConstString(archetype->GetName());
     }
     dict.insert({{depth, index}, type_name.GetStringRef()});
   }
+
+  // A monomorphized generic function has no archetypes and therefore no
+  // $τ_<depth>_<index> variables at all. Fall back to the substitutions
+  // recorded in the mangled name of the specialization.
+  if (dict.empty() && sc.function)
+    GetGenericParameterNamesFromSpecialization(
+        sc.function->GetMangled().GetMangledName().GetStringRef(), dict);
 }
 
 std::pair<std::string, std::optional<DemangledNameInfo>>
@@ -851,15 +1019,7 @@ SwiftLanguageRuntime::DemangleSymbolAsString(llvm::StringRef symbol,
     options.ShowFunctionArgumentTypes = true;
     break;
   case eDisplayTypeName:
-    options = swift::Demangle::DemangleOptions::SimplifiedUIDemangleOptions();
-    options.DisplayStdlibModule = false;
-    options.DisplayObjCModule = false;
-    options.QualifyEntities = true;
-    options.DisplayModuleNames = true;
-    options.DisplayLocalNameContexts = false;
-    options.DisplayDebuggerGeneratedModule = false;
-    options.ShowFunctionArgumentTypes = true;
-    options.ShowClosureSignature = false;
+    options = GetDisplayTypeNameDemangleOptions();
     break;
   }
 
@@ -1470,8 +1630,8 @@ SwiftLanguageRuntime::GetGenericSignature(llvm::StringRef function_name,
           swift::Demangle::Demangler dem;
           auto mangling = swift::Demangle::mangleNode(type_node, flavor);
           if (mangling.isSuccess())
-            signature.pack_expansions.back().mangled_type =
-                ts.RemangleAsType(dem, type_node, flavor).GetMangledTypeName();
+            signature.pack_expansions.back().mangled_type = ConstString(
+                ts.RemangleAsType(dem, type_node, flavor).GetMangledTypeName());
 
           // Assuming that there are no nested pack_expansions.
           return false;

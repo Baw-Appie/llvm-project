@@ -103,14 +103,11 @@ private:
     InSeqWasSet = true;
     InSeq.init(TRI);
     for (auto &MI : *this)
-      InSeq.accumulate(MI);
+      if (!MI.isDebugInstr())
+        InSeq.accumulate(MI);
   }
 
 public:
-  /// The index of this \p Candidate's \p OutlinedFunction in the list of
-  /// \p OutlinedFunctions.
-  unsigned FunctionIdx = 0;
-
   /// Identifier denoting the instructions to emit to call an outlined function
   /// from this point. Defined by the target.
   unsigned CallConstructionID = 0;
@@ -189,21 +186,12 @@ public:
     return InSeq.available(Reg);
   }
 
-  /// The number of instructions that would be saved by outlining every
-  /// candidate of this type.
-  ///
-  /// This is a fixed value which is not updated during the candidate pruning
-  /// process. It is only used for deciding which candidate to keep if two
-  /// candidates overlap. The true benefit is stored in the OutlinedFunction
-  /// for some given candidate.
-  unsigned Benefit = 0;
-
   Candidate(unsigned StartIdx, unsigned Len,
             MachineBasicBlock::iterator &FirstInst,
             MachineBasicBlock::iterator &LastInst, MachineBasicBlock *MBB,
-            unsigned FunctionIdx, unsigned Flags)
+            unsigned Flags)
       : StartIdx(StartIdx), Len(Len), FirstInst(FirstInst), LastInst(LastInst),
-        MBB(MBB), FunctionIdx(FunctionIdx), Flags(Flags) {}
+        MBB(MBB), Flags(Flags) {}
   Candidate() = delete;
 
   /// Used to ensure that \p Candidates are outlined in an order that
@@ -264,13 +252,11 @@ public:
   /// Return the number of instructions in this sequence.
   unsigned getNumInstrs() const { return Candidates[0].getLength(); }
 
-  OutlinedFunction(std::vector<Candidate> &Candidates, unsigned SequenceSize,
-                   unsigned FrameOverhead, unsigned FrameConstructionID)
+  OutlinedFunction(const std::vector<Candidate> &Candidates,
+                   unsigned SequenceSize, unsigned FrameOverhead,
+                   unsigned FrameConstructionID)
       : Candidates(Candidates), SequenceSize(SequenceSize),
         FrameOverhead(FrameOverhead), FrameConstructionID(FrameConstructionID) {
-    const unsigned B = getBenefit();
-    for (Candidate &C : Candidates)
-      C.Benefit = B;
   }
 
   OutlinedFunction() = delete;

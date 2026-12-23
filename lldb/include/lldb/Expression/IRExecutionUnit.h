@@ -19,7 +19,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/ADT/StringMap.h"
 
-#include "lldb/Core/ModuleList.h"
+#include "lldb/Expression/ExternalSymbolResolver.h"
 #include "lldb/Expression/IRMemoryMap.h"
 #include "lldb/Expression/ObjectFileJIT.h"
 #include "lldb/Symbol/SymbolContext.h"
@@ -81,14 +81,6 @@ public:
   void GetRunnableInfo(Status &error, lldb::addr_t &func_addr,
                        lldb::addr_t &func_end);
 
-  /// Accessors for IRForTarget and other clients that may want binary data
-  /// placed on their behalf.  The binary data is owned by the IRExecutionUnit
-  /// unless the client explicitly chooses to free it.
-
-  lldb::addr_t WriteNow(const uint8_t *bytes, size_t size, Status &error);
-
-  void FreeNow(lldb::addr_t allocation);
-
   /// ObjectFileJITDelegate overrides
   lldb::ByteOrder GetByteOrder() const override;
 
@@ -111,7 +103,13 @@ public:
   /// Accessor for the mutex that guards LLVM::getGlobalContext()
   static std::recursive_mutex &GetLLVMGlobalContextMutex();
 
-  lldb::addr_t FindSymbol(ConstString name, bool &missing_weak);
+  lldb::addr_t FindSymbol(ConstString name, bool &missing_weak) {
+    return m_external_symbol_resolver.FindSymbol(name, missing_weak);
+  }
+
+  ExternalSymbolResolver &GetExternalSymbolResolver() {
+    return m_external_symbol_resolver;
+  }
 
   void GetStaticInitializers(std::vector<lldb::addr_t> &static_initializers);
 
@@ -172,10 +170,15 @@ public:
   }
 
   void AppendPreferredSymbolContexts(SymbolContextList const &contexts) {
-    for (auto const &ctx : contexts)
-      if (ctx.module_sp)
-        m_preferred_modules.Append(ctx.module_sp);
+    m_external_symbol_resolver.AppendPreferredSymbolContexts(contexts);
   }
+
+  // BEGIN SWIFT
+  /// Mark the module as compiled for Embedded Swift.
+  void SetIsEmbeddedSwift(bool is_embedded_swift) {
+    m_is_embedded_swift = is_embedded_swift;
+  }
+  // END SWIFT
 
 private:
   /// Look up the object in m_address_map that contains a given address, find
@@ -230,24 +233,12 @@ private:
 
   Status DisassembleFunction(Stream &stream, lldb::ProcessSP &process_sp);
 
-  void CollectCandidateCNames(std::vector<ConstString> &C_names,
-                              ConstString name);
-
-  void CollectCandidateCPlusPlusNames(std::vector<ConstString> &CPP_names,
-                                      const std::vector<ConstString> &C_names,
-                                      const SymbolContext &sc);
-
-  lldb::addr_t FindInSymbols(const std::vector<ConstString> &names,
-                             const lldb_private::SymbolContext &sc,
-                             bool &symbol_was_missing_weak);
-
-  lldb::addr_t FindInRuntimes(const std::vector<ConstString> &names,
-                              const lldb_private::SymbolContext &sc);
-
-  lldb::addr_t FindInUserDefinedSymbols(const std::vector<ConstString> &names,
-                                        const lldb_private::SymbolContext &sc);
-
   void ReportSymbolLookupError(ConstString name);
+
+  // BEGIN SWIFT
+  /// Remove the modules that symbol lookups for this unit must not search.
+  void ExcludeModulesFromSymbolLookup(ModuleList &non_local_images);
+  // END SWIFT
 
   class MemoryManager : public llvm::SectionMemoryManager {
   public:
@@ -396,19 +387,18 @@ private:
                                                                ///JITted into
                                                                ///machine code
   const ConstString m_name;
-  SymbolContext m_sym_ctx; ///< Used for symbol lookups
+  ExternalSymbolResolver m_external_symbol_resolver;
   std::vector<ConstString> m_failed_lookups;
 
   std::atomic<bool> m_did_jit;
   // BEGIN SWIFT
   std::atomic<bool> m_in_populate_symtab = false;
+  bool m_is_embedded_swift = false;
   // END SWIFT
 
   lldb::addr_t m_function_load_addr;
   lldb::addr_t m_function_end_load_addr;
 
-  bool m_strip_underscore = true; ///< True for platforms where global symbols
-                                  ///  have a _ prefix
   bool m_reported_allocations; ///< True after allocations have been reported.
                                ///It is possible that
   ///< sections will be allocated when this is true, in which case they weren't
@@ -418,10 +408,6 @@ private:
   ///< opportunity for relocation.
 
   llvm::StringMap<uint64_t> m_section_size_map;
-  ///< Any Module in this list will be used for symbol/function lookup
-  ///< before any other module (except for the module corresponding to the
-  ///< current frame).
-  ModuleList m_preferred_modules;
 };
 
 } // namespace lldb_private

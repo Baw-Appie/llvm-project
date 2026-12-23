@@ -44,7 +44,7 @@ void *operator new(size_t bytes, clang::PreprocessingRecord &PR,
 
 /// Frees memory allocated in a Clang preprocessing record.
 void operator delete(void *ptr, clang::PreprocessingRecord &PR,
-                     unsigned) noexcept;
+                     unsigned size) noexcept;
 
 namespace clang {
 
@@ -192,7 +192,7 @@ class Token;
     /// The definition of the macro being expanded. May return null if
     /// this is a builtin macro.
     MacroDefinitionRecord *getDefinition() const {
-      return NameOrDef.dyn_cast<MacroDefinitionRecord *>();
+      return dyn_cast<MacroDefinitionRecord *>(NameOrDef);
     }
 
     // Implement isa/cast/dyncast/etc.
@@ -297,6 +297,9 @@ class Token;
                                                              FileID FID) {
       return std::nullopt;
     }
+
+    /// Read a preallocated skipped range from the external source.
+    virtual SourceRange ReadSkippedRange(unsigned Index) = 0;
   };
 
   /// A record of the steps taken while preprocessing a source file,
@@ -321,6 +324,9 @@ class Token;
 
     /// The set of ranges that were skipped by the preprocessor,
     std::vector<SourceRange> SkippedRanges;
+
+    /// Whether all skipped ranges that were loaded have already been loaded.
+    bool SkippedRangesAllLoaded = true;
 
     /// Global (loaded or local) ID for a preprocessed entity.
     /// Negative values are used to indicate preprocessed entities
@@ -377,6 +383,15 @@ class Token;
     /// corresponds to the first newly-allocated entity.
     unsigned allocateLoadedEntities(unsigned NumEntities);
 
+    /// Allocate space for a new set of loaded preprocessed skipped ranges.
+    ///
+    /// \returns The index into the set of loaded preprocessed ranges, which
+    /// corresponds to the first newly-allocated range.
+    unsigned allocateSkippedRanges(unsigned NumRanges);
+
+    /// Ensures that all external skipped ranges have been loaded.
+    void ensureSkippedRangesLoaded();
+
     /// Register a new macro definition.
     void RegisterMacroDefinition(MacroInfo *Macro, MacroDefinitionRecord *Def);
 
@@ -390,7 +405,9 @@ class Token;
     }
 
     /// Deallocate memory in the preprocessing record.
-    void Deallocate(void *Ptr) {}
+    void Deallocate(void *Ptr, size_t Size) {
+      BumpAlloc.Deallocate(Ptr, Size, /*Alignment=*/0);
+    }
 
     size_t getTotalMemory() const;
 
@@ -500,6 +517,7 @@ class Token;
 
     /// Retrieve all ranges that got skipped while preprocessing.
     const std::vector<SourceRange> &getSkippedRanges() {
+      ensureSkippedRangesLoaded();
       return SkippedRanges;
     }
 
@@ -559,8 +577,8 @@ inline void *operator new(size_t bytes, clang::PreprocessingRecord &PR,
 }
 
 inline void operator delete(void *ptr, clang::PreprocessingRecord &PR,
-                            unsigned) noexcept {
-  PR.Deallocate(ptr);
+                            unsigned size) noexcept {
+  PR.Deallocate(ptr, size);
 }
 
 #endif // LLVM_CLANG_LEX_PREPROCESSINGRECORD_H

@@ -1,3 +1,8 @@
+set(LLVM_TABLEGEN_PROJECT LLVM_HEADERS)
+set(LLVM_TARGET_DEFINITIONS InstrumentationOptions.td)
+llvm_tablegen(InstrumentationOptions.inc -gen-opt-parser-defs)
+add_public_tablegen_target(InstrumentationOptionsTableGen)
+
 add_llvm_component_library(LLVMInstrumentation
   AddressSanitizer.cpp
   AllocToken.cpp
@@ -14,6 +19,7 @@ add_llvm_component_library(LLVMInstrumentation
   NumericalStabilitySanitizer.cpp
   IndirectCallPromotion.cpp
   InstrProfiling.cpp
+  InstrumentationOptions.cpp
   KCFI.cpp
   LowerAllowCheckPass.cpp
   PGOCtxProfFlattening.cpp
@@ -26,6 +32,7 @@ add_llvm_component_library(LLVMInstrumentation
   SoftPointerAuth.cpp
   ValueProfileCollector.cpp
   ThreadSanitizer.cpp
+  ConcurrencySanitizer.cpp
   TypeSanitizer.cpp
   HWAddressSanitizer.cpp
   RealtimeSanitizer.cpp
@@ -34,6 +41,7 @@ add_llvm_component_library(LLVMInstrumentation
   ${LLVM_MAIN_INCLUDE_DIR}/llvm/Transforms
 
   DEPENDS
+  InstrumentationOptionsTableGen
   intrinsics_gen
 
   LINK_COMPONENTS
@@ -41,6 +49,7 @@ add_llvm_component_library(LLVMInstrumentation
   Core
   Demangle
   MC
+  Option
   Support
   TargetParser
   TransformUtils

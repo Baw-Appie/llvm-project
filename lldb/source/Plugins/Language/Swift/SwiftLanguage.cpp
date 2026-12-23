@@ -35,14 +35,20 @@
 
 #include "LogChannelSwift.h"
 #include "ObjCRuntimeSyntheticProvider.h"
+#include "SwiftExpressionOptions.h"
 #include "SwiftFormatters.h"
 
+#include <cassert>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 
 #include "lldb/lldb-enumerations.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/Basic/InitializeSwiftModules.h"
+#include "swift/Basic/Version.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "llvm/Support/ConvertUTF.h"
 
@@ -62,6 +68,29 @@ using lldb_private::formatters::swift::SetConfig;
 
 LLDB_PLUGIN_DEFINE(SwiftLanguage)
 
+/// The prefixes of the names that SwiftLanguageRuntime::IsSwiftMangledName()
+/// recognizes.
+static constexpr llvm::StringRef g_swift_mangling_prefixes[] = {
+    // Swift's older style of mangling used "_T" as a prefix, which other
+    // symbols may start with too, so only the old-style names of ObjC classes
+    // and protocols are recognized.
+    "_TtC", "_TtGC", "_TtP",
+    // Swift 4.2 used "$S", Swift 5 and onward use "$s", and Embedded Swift
+    // uses "$e".
+    "$S", "_$S", "$s", "_$s", "$e", "_$e",
+    // Mangled filenames.
+    "@__swiftmacro_",
+    // The async main entry point.
+    "async_Main", "_async_Main"};
+
+/// The mangling scheme that this plugin registered.
+static Mangled::ManglingScheme g_swift_scheme = Mangled::eManglingSchemeNone;
+
+/// The category that turns the synthetic children that Swift classes get from
+/// the Objective-C runtime on and off. It has no formatters of its own.
+static constexpr llvm::StringLiteral
+    g_runtime_synths_category("runtime-synthetics");
+
 void SwiftLanguage::Initialize() {
   LogChannelSwift::Initialize();
   static ConstString g_SwiftSharedStringClass("_TtCs21__SharedStringStorage");
@@ -69,23 +98,36 @@ void SwiftLanguage::Initialize() {
   static ConstString g_NSArrayClass1("_TtCs22__SwiftDeferredNSArray");
   PluginManager::RegisterPlugin(GetPluginNameStatic(), "Swift Language",
                                 CreateInstance, &DebuggerInitialize);
+  g_swift_scheme = Mangled::RegisterManglingScheme(g_swift_mangling_prefixes,
+                                                   eLanguageTypeSwift);
+
+  lldb::TypeCategoryImplSP runtime_synths_sp;
+  if (DataVisualization::Categories::GetCategory(
+          ConstString(g_runtime_synths_category), runtime_synths_sp)) {
+    runtime_synths_sp->AddLanguage(eLanguageTypeObjC_plus_plus);
+    runtime_synths_sp->AddLanguage(eLanguageTypeSwift);
+    DataVisualization::Categories::Enable(runtime_synths_sp,
+                                          TypeCategoryMap::Last);
+  }
 
   lldb_private::formatters::NSString_Additionals::GetAdditionalSummaries()
-      .emplace(
+      .try_emplace(
           g_SwiftSharedStringClass,
           lldb_private::formatters::swift::SwiftSharedString_SummaryProvider);
   lldb_private::formatters::NSString_Additionals::GetAdditionalSummaries()
-      .emplace(
+      .try_emplace(
           g_SwiftStringStorageClass,
           lldb_private::formatters::swift::SwiftStringStorage_SummaryProvider);
   lldb_private::formatters::NSArray_Additionals::GetAdditionalSummaries()
-      .emplace(g_NSArrayClass1,
-               lldb_private::formatters::swift::Array_SummaryProvider);
+      .try_emplace(g_NSArrayClass1,
+                   lldb_private::formatters::swift::Array_SummaryProvider);
   lldb_private::formatters::NSArray_Additionals::GetAdditionalSynthetics()
-      .emplace(g_NSArrayClass1,
-               lldb_private::formatters::swift::ArraySyntheticFrontEndCreator);
+      .try_emplace(
+          g_NSArrayClass1,
+          lldb_private::formatters::swift::ArraySyntheticFrontEndCreator);
 
-  initializeSwiftModules();
+  static std::once_flag g_initialize_swift_modules_once;
+  std::call_once(g_initialize_swift_modules_once, initializeSwiftModules);
 }
 
 void SwiftLanguage::Terminate() {
@@ -104,12 +146,85 @@ void SwiftLanguage::Terminate() {
   lldb_private::formatters::NSArray_Additionals::GetAdditionalSynthetics()
       .erase(g_NSArrayClass1);
 
+  Mangled::UnregisterManglingScheme(g_swift_scheme);
   PluginManager::UnregisterPlugin(CreateInstance);
+  LogChannelSwift::Terminate();
 }
 
 bool SwiftLanguage::SymbolNameFitsToLanguage(const Mangled &mangled) const {
   return SwiftLanguageRuntime::IsSwiftMangledName(
       mangled.GetMangledName().GetStringRef());
+}
+
+Language::DemangledName
+SwiftLanguage::DemangleSymbol(ConstString mangled,
+                              Mangled::ManglingScheme scheme,
+                              const DemangleOptions &options) const {
+  assert(scheme == g_swift_scheme);
+  const char *mangled_name = mangled.AsCString("");
+  Log *log = GetLog(LLDBLog::Demangle);
+  LLDB_LOGF(log, "demangle swift: %s", mangled_name);
+  auto [name, info] = SwiftLanguageRuntime::TrackedDemangleSymbolAsString(
+      mangled_name, SwiftLanguageRuntime::eTypeName, options.sc);
+
+  DemangledName demangled;
+  demangled.name = std::move(name);
+  if (options.want_info)
+    demangled.info = std::move(info);
+
+  // Don't cache the demangled name if the function isn't available yet.
+  demangled.cache = options.sc && options.sc->function;
+  if (!demangled.cache)
+    LLDB_LOGF(log, "demangle swift: %s -> \"%s\" (not cached)", mangled_name,
+              demangled.name.c_str());
+  else if (demangled.name.empty())
+    LLDB_LOGF(log, "demangle swift: %s -> error: failed to demangle",
+              mangled_name);
+  else
+    LLDB_LOGF(log, "demangle swift: %s -> \"%s\"", mangled_name,
+              demangled.name.c_str());
+  return demangled;
+}
+
+namespace {
+/// Parses Swift mangled function names, whose mangling tells whether a
+/// function is a method.
+class SwiftMangledNameParser : public Language::MangledNameParser {
+public:
+  std::optional<Mangled::FunctionNameParts>
+  Parse(const Mangled &mangled) override {
+    ConstString mangled_name = mangled.GetMangledName();
+    ConstString basename;
+    bool is_method = false;
+    if (!SwiftLanguageRuntime::MethodName::ExtractFunctionBasenameFromMangled(
+            mangled_name, basename, is_method))
+      return std::nullopt;
+
+    Mangled::FunctionNameParts parts;
+    if (basename && basename != mangled_name) {
+      parts.basename = basename;
+      parts.kind = is_method ? Mangled::FunctionNameKind::Method
+                             : Mangled::FunctionNameKind::InNamespace;
+    }
+    return parts;
+  }
+};
+} // namespace
+
+std::unique_ptr<Language::MangledNameParser>
+SwiftLanguage::CreateMangledNameParser(Mangled::ManglingScheme scheme) const {
+  assert(scheme == g_swift_scheme);
+  return std::make_unique<SwiftMangledNameParser>();
+}
+
+ConstString
+SwiftLanguage::GetDisplayDemangledName(const Mangled &mangled,
+                                       const SymbolContext *sc) const {
+  llvm::StringRef mangled_name = mangled.GetMangledName().GetStringRef();
+  if (!SwiftLanguageRuntime::IsSwiftMangledName(mangled_name))
+    return Language::GetDisplayDemangledName(mangled, sc);
+  return ConstString(SwiftLanguageRuntime::DemangleSymbolAsString(
+      mangled_name, SwiftLanguageRuntime::eSimplified, sc));
 }
 
 bool SwiftLanguage::IsTopLevelFunction(Function &function) {
@@ -190,6 +305,10 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
   AddCXXSynthetic(
       swift_category_sp,
       lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
+      "Swift.Int128", ConstString("Swift.Int128"), basic_synth_flags);
+  AddCXXSynthetic(
+      swift_category_sp,
+      lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
       "Swift.Int64", ConstString("Swift.Int64"), basic_synth_flags);
   AddCXXSynthetic(
       swift_category_sp,
@@ -208,6 +327,8 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
       lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
       "Swift.Int", ConstString("Swift.Int"), basic_synth_flags);
 
+  AddFormat(swift_category_sp, lldb::eFormatDecimal,
+            ConstString("Swift.Int128"), format_flags, false);
   AddFormat(swift_category_sp, lldb::eFormatDecimal, ConstString("Swift.Int64"),
             format_flags, false);
   AddFormat(swift_category_sp, lldb::eFormatDecimal, ConstString("Swift.Int32"),
@@ -219,6 +340,10 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
   AddFormat(swift_category_sp, lldb::eFormatDecimal, ConstString("Swift.Int"),
             format_flags, false);
 
+  AddCXXSynthetic(
+      swift_category_sp,
+      lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
+      "Swift.UInt128", ConstString("Swift.UInt128"), basic_synth_flags);
   AddCXXSynthetic(
       swift_category_sp,
       lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
@@ -241,6 +366,8 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
       "Swift.UInt", ConstString("Swift.UInt"), basic_synth_flags);
 
   AddFormat(swift_category_sp, lldb::eFormatUnsigned,
+            ConstString("Swift.UInt128"), format_flags, false);
+  AddFormat(swift_category_sp, lldb::eFormatUnsigned,
             ConstString("Swift.UInt64"), format_flags, false);
   AddFormat(swift_category_sp, lldb::eFormatUnsigned,
             ConstString("Swift.UInt32"), format_flags, false);
@@ -251,6 +378,10 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
   AddFormat(swift_category_sp, lldb::eFormatUnsigned, ConstString("Swift.UInt"),
             format_flags, false);
 
+  AddCXXSynthetic(
+      swift_category_sp,
+      lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
+      "Swift.Float16", ConstString("Swift.Float16"), basic_synth_flags);
   AddCXXSynthetic(
       swift_category_sp,
       lldb_private::formatters::swift::SwiftBasicTypeSyntheticFrontEndCreator,
@@ -409,6 +540,11 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
       "Swift.[Mutable]Span", ConstString("^Swift\\.(Mutable)?Span<.+>?"),
       synth_flags, true);
 
+  AddCXXSynthetic(swift_category_sp,
+                  lldb_private::formatters::swift::RefSyntheticFrontEndCreator,
+                  "Swift.Ref synthetic children",
+                  ConstString("^Swift\\.Ref<.+>$"), synth_flags, true);
+
   DictionaryConfig::Get().RegisterSyntheticChildrenCreators(swift_category_sp,
                                                             synth_flags);
   SetConfig::Get().RegisterSyntheticChildrenCreators(swift_category_sp,
@@ -504,6 +640,23 @@ static void LoadSwiftFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
   AddCXXSummary(swift_category_sp, staticstring_summary_provider,
                 "Swift.StaticString summary provider",
                 ConstString("Swift.StaticString"), summary_flags);
+  AddCXXSummary(swift_category_sp,
+                lldb_private::formatters::swift::Duration_SummaryProvider,
+                "Swift.Duration summary provider",
+                ConstString("Swift.Duration"), summary_flags);
+
+  AddCXXSummary(
+      swift_category_sp,
+      lldb_private::formatters::swift::ContinuousClockInstant_SummaryProvider,
+      "Swift ContinuousClock.Instant summary provider",
+      ConstString("Swift.ContinuousClock.Instant"), summary_flags);
+
+  AddCXXSummary(
+      swift_category_sp,
+      lldb_private::formatters::swift::SuspendingClockInstant_SummaryProvider,
+      "Swift SuspendingClock.Instant summary provider",
+      ConstString("Swift.SuspendingClock.Instant"), summary_flags);
+
   AddCXXSummary(swift_category_sp,
                 lldb_private::formatters::NSStringSummaryProvider,
                 "Swift.__StringStorage summary provider",
@@ -699,6 +852,12 @@ LoadFoundationValueTypesFormatters(lldb::TypeCategoryImplSP swift_category_sp) {
       "Notification.Name summary provider",
       ConstString("Foundation.Notification.Name"),
       TypeSummaryImpl::Flags(summary_flags).SetDontShowChildren(true));
+  lldb_private::formatters::AddCXXSummary(
+      swift_category_sp,
+      lldb_private::formatters::swift::NotificationName_SummaryProvider,
+      "Notification.Name summary provider",
+      ConstString("Foundation.NSNotification.Name"),
+      TypeSummaryImpl::Flags(summary_flags).SetDontShowChildren(true));
 
   lldb_private::formatters::AddCXXSummary(
       swift_category_sp, lldb_private::formatters::swift::URL_SummaryProvider,
@@ -839,9 +998,8 @@ SwiftLanguage::GetHardcodedSummaries() {
         return swift_metatype_summary_sp;
       }
       llvm::StringRef tau_ = u8"$\u03C4_";
-      if (valobj.GetName().GetLength() > 12 &&
-          valobj.GetName().GetStringRef().starts_with(tau_) &&
-          type.GetTypeName() == g_RawPointerType) {
+      if (valobj.GetName().size() > 12 && valobj.GetName().starts_with(tau_) &&
+          type.GetTypeName() == g_RawPointerType.GetStringRef()) {
         if (!swift_metatype_summary_sp.get()) {
           TypeSummaryImpl::Flags flags;
           flags.SetCascades(true)
@@ -986,12 +1144,12 @@ class ValueObjectWrapperSyntheticChildren : public SyntheticChildren {
       return idx == 0 ? m_backend.GetSP() : nullptr;
     }
 
-    llvm::Expected<size_t> GetIndexOfChildWithName(ConstString name) override {
+    llvm::Expected<size_t>
+    GetIndexOfChildWithName(llvm::StringRef name) override {
       if (m_backend.GetName() == name) {
         return 0;
       }
-      return llvm::createStringError("Type has no child named '%s'",
-                                     name.AsCString(""));
+      return llvm::createStringErrorV("Type has no child named '{0}'", name);
     }
 
     lldb::ChildCacheState Update() override {
@@ -1000,7 +1158,7 @@ class ValueObjectWrapperSyntheticChildren : public SyntheticChildren {
 
     bool MightHaveChildren() override { return true; }
 
-    ConstString GetSyntheticTypeName() override {
+    std::string GetSyntheticTypeName() override {
       return m_backend.GetCompilerType().GetTypeName();
     }
   };
@@ -1031,7 +1189,7 @@ private:
 HardcodedFormatters::HardcodedSyntheticFinder
 SwiftLanguage::GetHardcodedSynthetics() {
   static std::once_flag g_initialize;
-  static ConstString g_runtime_synths_category_name("runtime-synthetics");
+  static ConstString g_runtime_synths_category_name(g_runtime_synths_category);
   static HardcodedFormatters::HardcodedSyntheticFinder g_formatters;
 
   std::call_once(g_initialize, []() -> void {
@@ -1133,7 +1291,7 @@ SwiftLanguage::GetHardcodedSynthetics() {
               if ((TypeSystemClang::IsObjCObjectPointerType(type) ||
                    TypeSystemClang::IsObjCObjectOrInterfaceType(type)) &&
                   SwiftLanguageRuntime::IsSwiftClassName(
-                      type.GetTypeName().GetCString()))
+                      type.GetTypeName().c_str()))
                 return true;
 
               return false;
@@ -1255,7 +1413,7 @@ SwiftLanguage::GetHardcodedSynthetics() {
         }
       }
 
-      casted_to_swift->SetName(ConstString("Swift_Type"));
+      casted_to_swift->SetName("Swift_Type");
 
       SyntheticChildrenSP synth_sp;
       if (should_wrap_in_ptr) {
@@ -1308,7 +1466,13 @@ SwiftLanguage::GetHardcodedSynthetics() {
                               "Could not get decl from clang type");
         return nullptr;
       }
-      auto casted = valobj.Cast(original_type);
+      ValueObjectSP casted;
+      if (swift_type_system->IsForeignReferenceType(type.GetOpaqueQualType()))
+        casted = valobj.CreateChildValueObjectFromAddress(
+            "Clang_Type", valobj.GetPointerValue().address,
+            ExecutionContext(valobj.GetExecutionContextRef()), original_type);
+      else
+        casted = valobj.Cast(original_type);
       if (!casted) {
         LLDB_LOG_VERBOSE(log, "[Matching Clang imported type] - "
                               "Could not cast value object to clang type");
@@ -1332,13 +1496,23 @@ SwiftLanguage::GetHardcodedSynthetics() {
         if (!SwiftASTContext::ShouldEnableCXXInterop(cu))
           return nullptr;
       } else if (sc.module_sp) {
-        if (!sc.module_sp->IsSwiftCxxInteropEnabled())
+        auto ts_or_err =
+            sc.module_sp->GetTypeSystemForLanguage(eLanguageTypeSwift);
+        if (!ts_or_err) {
+          LLDB_LOG_ERRORV(log, ts_or_err.takeError(),
+                          "[Matching Clang imported type] - "
+                          "Could not get Swift type system: {0}");
+          return nullptr;
+        }
+        auto *module_ts =
+            llvm::dyn_cast_or_null<TypeSystemSwiftTypeRef>(ts_or_err->get());
+        if (!module_ts || !module_ts->IsSwiftCxxInteropEnabled())
           return nullptr;
       } else {
         return nullptr;
       }
 
-      casted->SetName(ConstString("Clang_Type"));
+      casted->SetName("Clang_Type");
 
       SyntheticChildrenSP synth_sp =
           SyntheticChildrenSP(new ValueObjectWrapperSyntheticChildren(
@@ -1393,11 +1567,42 @@ SwiftLanguage::GetPossibleFormattersMatches(
   if (!runtime->GetDynamicTypeAndAddress(valobj, use_dynamic, type_and_or_name,
                                          address, value_type, local_buffer))
     return result;
-  if (ConstString name = type_and_or_name.GetName())
+  if (std::string name = type_and_or_name.GetName(); !name.empty())
     result.push_back(
-        {name, valobj.GetTargetSP()->GetDebugger().GetScriptInterpreter(),
+        {std::move(name),
+         valobj.GetTargetSP()->GetDebugger().GetScriptInterpreter(),
          TypeImpl(compiler_type), FormattersMatchCandidate::Flags{}});
   return result;
+}
+
+std::vector<lldb::LanguageType>
+SwiftLanguage::GetFormatterLanguages(lldb::LanguageType language) const {
+  // Swift classes can derive from Objective-C classes, and Objective-C objects
+  // can be instances of Swift classes.
+  if (language == eLanguageTypeSwift)
+    return {eLanguageTypeSwift, eLanguageTypeObjC};
+  if (language == eLanguageTypeObjC)
+    return {eLanguageTypeSwift};
+  // C++ code can use Swift types through Swift/C++ interoperability.
+  if (Language::LanguageIsCPlusPlus(language) &&
+      language != eLanguageTypeObjC_plus_plus)
+    return {eLanguageTypeSwift};
+  return {};
+}
+
+bool SwiftLanguage::IsCategoryApplicable(
+    lldb::LanguageType category_language,
+    lldb::LanguageType valobj_language) const {
+  if (category_language != eLanguageTypeSwift)
+    return Language::IsCategoryApplicable(category_language, valobj_language);
+  return valobj_language == eLanguageTypeSwift ||
+         valobj_language == eLanguageTypeObjC ||
+         valobj_language == eLanguageTypeObjC_plus_plus;
+}
+
+std::unique_ptr<OptionGroupLanguageExpression>
+SwiftLanguage::CreateExpressionOptions() {
+  return std::make_unique<SwiftExpressionOptions>();
 }
 
 static void SplitDottedName(llvm::StringRef name,
@@ -1543,7 +1748,7 @@ std::unique_ptr<Language::TypeScavenger> SwiftLanguage::GetTypeScavenger() {
                                 .dyn_cast_or_null<SwiftASTContext>())
                       if (auto ts = swift_ast_ctx->GetTypeSystemSwiftTypeRef())
                         result_type = ts->GetTypeFromMangledTypename(
-                            result_type.GetMangledTypeName());
+                            ConstString(result_type.GetMangledTypeName()));
                   }
                   results.insert(TypeOrDecl(result_type));
                 }
@@ -1698,10 +1903,10 @@ SwiftLanguage::GetFormatterPrefixSuffix(llvm::StringRef type_hint) {
 
 DumpValueObjectOptions::DeclPrintingHelper
 SwiftLanguage::GetDeclPrintingHelper() {
-  return [](ConstString type_name, ConstString var_name,
+  return [](llvm::StringRef type_name, llvm::StringRef var_name,
             const DumpValueObjectOptions &options, Stream &stream) -> bool {
-    std::string type_name_str(type_name ? type_name.GetCString() : "");
-    if (type_name) {
+    std::string type_name_str(type_name);
+    if (!type_name.empty()) {
       for (auto iter = type_name_str.find(" *"); iter != std::string::npos;
            iter = type_name_str.find(" *")) {
         type_name_str.erase(iter, 2);
@@ -1715,8 +1920,8 @@ SwiftLanguage::GetDeclPrintingHelper() {
 
     if (!type_name_str.empty())
       stream.Printf("%s ", type_name_str.c_str());
-    if (var_name)
-      stream.Printf("%s =", var_name.GetCString());
+    if (!var_name.empty())
+      stream.Printf("%s =", var_name.str().c_str());
     else if (!options.m_hide_name)
       stream.Printf(" =");
 
@@ -1734,7 +1939,7 @@ LazyBool SwiftLanguage::IsLogicalTrue(ValueObject &valobj, Status &error) {
   Flags type_flags(valobj_type.GetTypeInfo());
   if (valobj_type.GetTypeSystem().isa_and_nonnull<TypeSystemSwift>()) {
     if (type_flags.AllSet(eTypeIsStructUnion) &&
-        valobj_type.GetTypeName() == g_SwiftBool) {
+        valobj_type.GetTypeName() == g_SwiftBool.GetStringRef()) {
       ValueObjectSP your_value_sp(valobj.GetChildMemberWithName(g_value, true));
       if (!your_value_sp) {
         error = Status::FromErrorString("unexpected data layout");
@@ -1899,7 +2104,7 @@ std::string SwiftLanguage::GetFunctionDisplayArgs(
       continue;
     StreamString ss;
     const char *var_representation = nullptr;
-    const char *var_name = var_value_sp->GetName().GetCString();
+    std::string var_name = var_value_sp->GetName().str();
     if (var_value_sp->GetCompilerType().IsValid()) {
       if (var_value_sp && exe_scope->CalculateTarget())
         var_value_sp = var_value_sp->GetQualifiedRepresentationIfAvailable(
@@ -1929,13 +2134,13 @@ std::string SwiftLanguage::GetFunctionDisplayArgs(
       s.PutCString(", ");
     if (var_value_sp->GetError().Success()) {
       if (var_representation)
-        s.Printf("%s=%s", var_name, var_representation);
+        s.Printf("%s=%s", var_name.c_str(), var_representation);
       else
-        s.Printf("%s=%s at %s", var_name,
-                 var_value_sp->GetTypeName().GetCString(),
+        s.Printf("%s=%s at %s", var_name.c_str(),
+                 var_value_sp->GetTypeName().c_str(),
                  var_value_sp->GetLocationAsCString());
     } else
-      s.Printf("%s=<unavailable>", var_name);
+      s.Printf("%s=<unavailable>", var_name.c_str());
   }
 
   if (close_paren)
@@ -1971,92 +2176,97 @@ SwiftLanguage::GetDemangledFunctionNameWithoutArguments(Mangled mangled) const {
   return mangled_name;
 }
 
-static llvm::Expected<std::pair<llvm::StringRef, DemangledNameInfo>>
+static llvm::Expected<std::pair<std::string, DemangledNameInfo>>
 GetAndValidateInfo(const SymbolContext &sc) {
   Mangled mangled = sc.GetPossiblyInlinedFunctionName();
-  if (!mangled)
-    return llvm::createStringError("Function does not have a mangled name.");
+  llvm::StringRef mangled_name = mangled.GetMangledName().GetStringRef();
+  if (!SwiftLanguageRuntime::IsSwiftMangledName(mangled_name))
+    return llvm::createStringError(
+        "Function does not have a Swift mangled name.");
 
-  auto demangled_name =
-      mangled.GetDemangledName(nullptr, Mangled::eCompactName).GetStringRef();
+  // Mangled caches only the full form, and once it has been computed hands
+  // that back for any request, so demangle the compact form here.
+  auto [demangled_name, info] =
+      SwiftLanguageRuntime::TrackedDemangleSymbolAsString(
+          mangled_name, SwiftLanguageRuntime::eSimplified);
   if (demangled_name.empty())
     return llvm::createStringError(
-        "Function '%s' does not have a demangled name.",
-        mangled.GetMangledName().AsCString(""));
-
-  const DemangledNameInfo *info = mangled.GetDemangledInfo();
-  if (!info)
-    return llvm::createStringError(
-        "Function '%s' does not have demangled info.", demangled_name.data());
+        "Function '%s' does not have a demangled name.", mangled_name.data());
 
   // Function without a basename is nonsense.
-  if (!info->hasBasename())
+  if (!info.hasBasename())
     return llvm::createStringError(
         "The demangled name for '%s does not have basename range.",
-        demangled_name.data());
+        demangled_name.c_str());
 
-  return std::make_pair(demangled_name, *info);
+  return std::make_pair(std::move(demangled_name), std::move(info));
 }
 
-static llvm::Expected<llvm::StringRef>
+static llvm::Expected<std::string>
 GetDemangledBasename(const SymbolContext &sc) {
   auto info_or_err = GetAndValidateInfo(sc);
   if (!info_or_err)
     return info_or_err.takeError();
 
-  auto [demangled_name, info] = *info_or_err;
+  auto &[demangled_name, info] = *info_or_err;
 
-  return demangled_name.slice(info.BasenameRange.first,
-                              info.BasenameRange.second);
+  return llvm::StringRef(demangled_name)
+      .slice(info.BasenameRange.first, info.BasenameRange.second)
+      .str();
 }
 
-static llvm::Expected<llvm::StringRef>
+static llvm::Expected<std::string>
 GetDemangledNameQualifiers(const SymbolContext &sc) {
   auto info_or_err = GetAndValidateInfo(sc);
   if (!info_or_err)
     return info_or_err.takeError();
 
-  auto [demangled_name, info] = *info_or_err;
+  auto &[demangled_name, info] = *info_or_err;
 
   if (!info.hasPrefix())
     return llvm::createStringError(
         "The demangled name for '%s does not have a name qualifiers range.",
-        demangled_name.data());
+        demangled_name.c_str());
 
-  return demangled_name.slice(info.NameQualifiersRange.first,
-                              info.NameQualifiersRange.second);
+  return llvm::StringRef(demangled_name)
+      .slice(info.NameQualifiersRange.first, info.NameQualifiersRange.second)
+      .str();
 }
 
-static llvm::Expected<llvm::StringRef>
+static llvm::Expected<std::string>
 GetDemangledFunctionPrefix(const SymbolContext &sc) {
   auto info_or_err = GetAndValidateInfo(sc);
   if (!info_or_err)
     return info_or_err.takeError();
 
-  auto [demangled_name, info] = *info_or_err;
+  auto &[demangled_name, info] = *info_or_err;
 
   if (!info.hasPrefix())
     return llvm::createStringError(
         "The demangled name for '%s does not have a prefix range.",
-        demangled_name.data());
+        demangled_name.c_str());
 
-  return demangled_name.slice(info.PrefixRange.first, info.PrefixRange.second);
+  return llvm::StringRef(demangled_name)
+      .slice(info.PrefixRange.first, info.PrefixRange.second)
+      .str();
 }
 
-static llvm::Expected<llvm::StringRef>
+static llvm::Expected<std::string>
 GetDemangledFunctionSuffix(const SymbolContext &sc) {
   auto info_or_err = GetAndValidateInfo(sc);
   if (!info_or_err)
     return info_or_err.takeError();
 
-  auto [demangled_name, info] = *info_or_err;
+  auto &[demangled_name, info] = *info_or_err;
 
   if (!info.hasSuffix())
     return llvm::createStringError(
         "The demangled name for '%s does not have a suffix range.",
-        demangled_name.data());
+        demangled_name.c_str());
 
-  return demangled_name.slice(info.SuffixRange.first, info.SuffixRange.second);
+  return llvm::StringRef(demangled_name)
+      .slice(info.SuffixRange.first, info.SuffixRange.second)
+      .str();
 }
 
 static bool PrintDemangledArgumentList(Stream &s, const SymbolContext &sc) {
@@ -2069,13 +2279,13 @@ static bool PrintDemangledArgumentList(Stream &s, const SymbolContext &sc) {
                    "frame-format variable: {0}");
     return false;
   }
-  auto [demangled_name, info] = *info_or_err;
+  auto &[demangled_name, info] = *info_or_err;
 
   if (!info.hasArguments())
     return false;
 
-  s << demangled_name.slice(info.ArgumentsRange.first,
-                            info.ArgumentsRange.second);
+  s << llvm::StringRef(demangled_name)
+           .slice(info.ArgumentsRange.first, info.ArgumentsRange.second);
 
   return true;
 }
@@ -2214,6 +2424,10 @@ static PluginProperties &GetGlobalPluginProperties() {
 
 FormatEntity::Entry SwiftLanguage::GetFunctionNameFormat() const {
   return GetGlobalPluginProperties().GetFunctionNameFormat();
+}
+
+std::string SwiftLanguage::GetVersionInfo() const {
+  return swift::version::getSwiftFullVersion();
 }
 
 void SwiftLanguage::DebuggerInitialize(Debugger &debugger) {
@@ -2369,9 +2583,192 @@ SwiftLanguage::GetFunctionNameInfo(ConstString name) const {
   return {func_name_type, ConstString(basename)};
 }
 
-std::string SwiftLanguage::GetParentNameIfClosure(Function &func) const {
-  return SwiftLanguageRuntime::GetParentNameIfClosure(func);
+/// If `sc` represents a closure, returns sc.function and all parent
+/// functions up to and including the first function that is not a closure. If
+/// `sc` is not a closure, returns a list containing only sc.function.
+static llvm::SmallVector<Function *>
+GetParentFunctionsWhileClosure(const SymbolContext &sc) {
+  // The algorithm below terminates on the assumption that
+  // `GetParentNameIfClosure()` produces an empty string when composing that
+  // function with itself enough times. For safety, define an upper limit.
+  constexpr auto upper_limit = 8;
+
+  llvm::SmallVector<Function *> parents;
+  Function *root = sc.function;
+  if (root == nullptr)
+    return parents;
+
+  parents.push_back(root);
+  for (int idx = 0; idx < upper_limit; idx++) {
+    std::string parent = SwiftLanguageRuntime::GetParentNameIfClosure(*root);
+    if (parent.empty())
+      break;
+
+    // Find the enclosing function, if it exists.
+    SymbolContextList sc_list;
+    std::vector<Module::LookupInfo> lookup_info =
+        Module::LookupInfo::MakeLookupInfos(
+            ConstString(parent), lldb::FunctionNameType::eFunctionNameTypeFull,
+            lldb::eLanguageTypeSwift);
+    sc.module_sp->FindFunctions(lookup_info, CompilerDeclContext(),
+                                ModuleFunctionSearchOptions(), sc_list);
+    if (sc_list.GetSize() != 1 || sc_list[0].function == nullptr)
+      break;
+    parents.push_back(sc_list[0].function);
+    root = sc_list[0].function;
+  }
+  return parents;
 }
+
+/// Scans the line table of `function` looking for the first entry whose line
+/// number is `line_number`. If no such entry is found, returns the entry
+/// closest to but after `line_number`.
+static std::optional<Address> FindAddressForLineNumber(Function &function,
+                                                       uint32_t line_number) {
+  CompileUnit *cu = function.GetCompileUnit();
+  LineTable *line_table = cu ? cu->GetLineTable() : nullptr;
+  if (line_table == nullptr)
+    return std::nullopt;
+
+  // Get the first line entry for this function.
+  AddressRange func_range = function.GetAddressRanges().front();
+  uint32_t first_entry_idx;
+  {
+    LineEntry first_line_entry;
+    line_table->FindLineEntryByAddress(func_range.GetBaseAddress(),
+                                       first_line_entry, &first_entry_idx);
+  }
+
+  LineEntry best_match;
+  for (uint32_t entry_idx = first_entry_idx; entry_idx < line_table->GetSize();
+       entry_idx++) {
+    LineEntry next_line;
+    line_table->GetLineEntryAtIndex(entry_idx, next_line);
+
+    // Stop if this entry is outside the range of `function`.
+    Address base_addr = next_line.range.GetBaseAddress();
+    if (!func_range.ContainsFileAddress(base_addr))
+      break;
+
+    // Stop on an exact match.
+    if (next_line.line == line_number) {
+      best_match = next_line;
+      break;
+    }
+
+    // Otherwise, keep track of the best match so far.
+    if (next_line.line > line_number && next_line.line < best_match.line)
+      best_match = next_line;
+  }
+
+  return best_match.range.GetBaseAddress();
+}
+
+/// Given a list of functions, returns a map: Function -> VariableList
+/// containing local variables of each function.
+static std::map<Function *, VariableList>
+GetFuncToLocalVariablesMap(llvm::ArrayRef<Function *> funcs) {
+  std::map<Function *, VariableList> map;
+  for (Function *function : funcs) {
+    VariableList &variable_list = map[function];
+    Block &block = function->GetBlock(true /*can_create=*/);
+    block.AppendBlockVariables(
+        true /*can_create=*/, true /*get_child_block_variables=*/,
+        true /*stop_if_child_block_is_inlined_function=*/,
+        [](Variable *v) { return true; }, &variable_list);
+  }
+  return map;
+}
+
+/// Returns the first line associated with `function`.
+static uint32_t GetLineNumberForFunction(Function &function) {
+  SupportFileNSP func_decl_file_nsp = std::make_shared<SupportFile>();
+  uint32_t line_num = 0;
+  function.GetStartLineSourceInfo(func_decl_file_nsp, line_num);
+  return line_num;
+}
+
+/// Checks if `var` is in scope inside `function` at line `line_number`.
+/// If this check can't be done, a best-effort comparison of:
+///    line_number >= var.line_number
+/// is performed.
+static bool IsVariableInScopeAtLine(uint32_t line_number,
+                                    std::optional<Address> line_addr,
+                                    Variable &var) {
+  auto fallback_line_comp = [&] {
+    return line_number >= var.GetDeclaration().GetLine();
+  };
+
+  if (!line_addr)
+    return fallback_line_comp();
+
+  Block *defining_block = line_addr->CalculateSymbolContextBlock();
+  if (defining_block)
+    return var.IsInScope(*defining_block, *line_addr);
+  return fallback_line_comp();
+}
+
+/// If `closure_sc` represents a closure, returns the parent function where a
+/// variable named `variable_name` exists, or nullptr.
+static Function *
+FindParentOfClosureWithVariable(llvm::StringRef variable_name,
+                                const SymbolContext &closure_sc) {
+  llvm::SmallVector<Function *> function_chain =
+      GetParentFunctionsWhileClosure(closure_sc);
+  if (function_chain.empty())
+    return nullptr;
+
+  std::map<Function *, VariableList> func_to_locals =
+      GetFuncToLocalVariablesMap(function_chain);
+
+  llvm::ArrayRef<Function *> children =
+      llvm::ArrayRef(function_chain).drop_back();
+  llvm::ArrayRef<Function *> parents =
+      llvm::ArrayRef(function_chain).drop_front();
+
+  for (auto [parent, child] : llvm::zip_equal(parents, children)) {
+    VariableList &parent_variables = func_to_locals[parent];
+    uint32_t child_line_number = GetLineNumberForFunction(*child);
+    std::optional<Address> parent_line_addr =
+        FindAddressForLineNumber(*parent, child_line_number);
+
+    for (const VariableSP &var : parent_variables)
+      if (var->GetName() == variable_name &&
+          IsVariableInScopeAtLine(child_line_number, parent_line_addr, *var))
+        return parent;
+  }
+  return nullptr;
+}
+
+/// Returns true if a variable named `name` is visible at the location `sc`
+/// describes.
+static bool IsVariableInScope(llvm::StringRef name, const SymbolContext &sc) {
+  if (!sc.block)
+    return false;
+  VariableList variables;
+  sc.block->AppendVariables(
+      /*can_create=*/true, /*get_parent_variables=*/true,
+      /*stop_if_block_is_inlined_function=*/true,
+      [&](Variable *var) { return var->GetName() == name; }, &variables);
+  return !variables.Empty();
+}
+
+std::string
+SwiftLanguage::GetMissingVariableDiagnostic(llvm::StringRef name,
+                                            const SymbolContext &sc) const {
+  // A variable the frame defines was captured, so it is missing from the
+  // expression for some other reason.
+  if (IsVariableInScope(name, sc))
+    return {};
+  Function *parent_func = FindParentOfClosureWithVariable(name, sc);
+  if (!parent_func)
+    return {};
+  return llvm::formatv("A variable named '{0}' existed in function '{1}', but "
+                       "it was not captured in the closure.\nHint: the "
+                       "variable may be available in a parent frame.",
+                       name, parent_func->GetDisplayName().GetStringRef());
+}
+
 //------------------------------------------------------------------
 // Static Functions
 //------------------------------------------------------------------

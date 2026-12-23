@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "lldb/Core/Module.h"
+#include "lldb/Target/Language.h"
 #include "lldb/Utility/LLDBAssert.h"
 #include "lldb/Utility/LLDBLog.h"
 #include "lldb/Utility/Log.h"
@@ -34,6 +35,16 @@
 
 using namespace lldb_private;
 using namespace clang;
+
+/// Locks the TypeSystemClang that owns the given ASTContext, as it might be
+/// shared between threads. Returns an empty lock if the ASTContext doesn't
+/// belong to a TypeSystemClang.
+static std::unique_lock<TypeSystemClangMutex>
+LockTypeSystemOf(clang::ASTContext *ast) {
+  if (TypeSystemClang *ts = TypeSystemClang::GetASTContext(ast))
+    return std::unique_lock<TypeSystemClangMutex>(ts->GetMutex());
+  return {};
+}
 
 CompilerType ClangASTImporter::CopyType(TypeSystemClang &dst_ast,
                                         const CompilerType &src_type) {
@@ -211,7 +222,7 @@ public:
   }
 
   ~DeclContextOverride() {
-    for (const std::pair<clang::Decl *, Backup> &backup : m_backups) {
+    for (const auto &backup : m_backups) {
       backup.first->setDeclContext(backup.second.decl_context);
       backup.first->setLexicalDeclContext(backup.second.lexical_decl_context);
     }
@@ -545,8 +556,7 @@ static bool ImportOffsetMap(clang::ASTContext *dest_ctx,
   // DenseMap with a pointer as the key type, this means we cannot simply
   // iterate over the map, as the order will be non-deterministic.  Instead we
   // have to sort by the offset and then insert in sorted order.
-  typedef llvm::DenseMap<const D *, O> MapType;
-  typedef typename MapType::value_type PairType;
+  typedef std::pair<const D *, O> PairType;
   std::vector<PairType> sorted_items;
   sorted_items.reserve(source_map.size());
   sorted_items.assign(source_map.begin(), source_map.end());
@@ -644,6 +654,8 @@ bool ClangASTImporter::importRecordLayoutFromOrigin(
 
   if (origin_record.IsInvalid())
     return false;
+
+  auto origin_lock = LockTypeSystemOf(&origin_record->getASTContext());
 
   std::remove_reference_t<decltype(field_offsets)> origin_field_offsets;
   std::remove_reference_t<decltype(base_offsets)> origin_base_offsets;
@@ -1043,6 +1055,8 @@ ClangASTImporter::MapCompleter::~MapCompleter() = default;
 
 llvm::Expected<Decl *>
 ClangASTImporter::ASTImporterDelegate::ImportImpl(Decl *From) {
+  auto source_lock = LockTypeSystemOf(m_source_ctx);
+
   // FIXME: The Minimal import mode of clang::ASTImporter does not correctly
   // import Lambda definitions. Work around this for now by not importing
   // lambdas at all. This is most likely encountered when importing decls from
@@ -1136,6 +1150,8 @@ ClangASTImporter::ASTImporterDelegate::ImportImpl(Decl *From) {
 
 void ClangASTImporter::ASTImporterDelegate::ImportDefinitionTo(
     clang::Decl *to, clang::Decl *from) {
+  auto source_lock = LockTypeSystemOf(m_source_ctx);
+
   Log *log = GetLog(LLDBLog::Expressions);
 
   auto getDeclName = [](Decl const *decl) {
@@ -1300,8 +1316,20 @@ void ClangASTImporter::ASTImporterDelegate::Imported(clang::Decl *from,
   }
 
   lldb::user_id_t user_id = LLDB_INVALID_UID;
-  if (std::optional<ClangASTMetadata> metadata = m_main.GetDeclMetadata(from))
+  if (std::optional<ClangASTMetadata> metadata = m_main.GetDeclMetadata(from)) {
     user_id = metadata->GetUserID();
+    lldb::LanguageType lang_type = metadata->GetLanguageType();
+    if (Language::LanguageIsRust(lang_type)) {
+      if (TypeSystemClang *to_ts =
+              TypeSystemClang::GetASTContext(&to->getASTContext())) {
+        ClangASTMetadata to_metadata;
+        if (std::optional<ClangASTMetadata> existing = to_ts->GetMetadata(to))
+          to_metadata = *existing;
+        to_metadata.SetLanguageType(lang_type);
+        to_ts->SetMetadata(to, to_metadata);
+      }
+    }
+  }
 
   if (log) {
     if (NamedDecl *from_named_decl = dyn_cast<clang::NamedDecl>(from)) {

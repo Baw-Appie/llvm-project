@@ -14,8 +14,13 @@ from lit.llvm import llvm_config
 from lit.llvm.subst import FindTool
 from lit.llvm.subst import ToolSubst
 
+sys.path.append(os.path.join(config.lldb_src_root, "test"))
 site.addsitedir(os.path.dirname(__file__))
 from helper import toolchain
+
+import lldbprewarm
+
+lldbprewarm.prewarm(lit_config, config)
 
 # name: The name of this test suite.
 config.name = "lldb-shell"
@@ -48,21 +53,27 @@ llvm_config.with_system_environment(
     ]
 )
 
+# Enable sanitizer runtime flags.
 if config.llvm_use_sanitizer:
+    config.environment["ASAN_OPTIONS"] = "detect_stack_use_after_return=1"
     # Begin Swift mod.
     # Swift's libReflection builds without ASAN, which causes a known
     # false positive in std::vector. We also want to support testing a sanitized
     # lldb using unsanitized llvm, clang, and swift libraries.
-    config.environment[
-        "ASAN_OPTIONS"
-    ] = "detect_container_overflow=0:detect_stack_use_after_return=1"
+    config.environment["ASAN_OPTIONS"] += ":detect_container_overflow=0"
     # FIXME: This is the wrong place to disable this. This is working
     # around the fact that the ci.swift.org scripts build only LLDB with
     # asan and this creates an ODR violation in Allocator.h that breaks
     # poisoning.
-    config.environment['ASAN_OPTIONS'] += ':' + 'allow_user_poisoning=0'
+    config.environment["ASAN_OPTIONS"] += ":allow_user_poisoning=0"
     # End Swift mod.
-    config.environment["TSAN_OPTIONS"] = "halt_on_error=1"
+    tsan_suppressions = os.path.join(
+        os.path.dirname(config.test_source_root), "tsan-suppressions.txt"
+    )
+    tsan_options = "halt_on_error=1:suppressions=" + tsan_suppressions
+    if config.lldb_test_extra_tsan_options:
+        tsan_options += ":" + config.lldb_test_extra_tsan_options
+    config.environment["TSAN_OPTIONS"] = tsan_options
     config.environment["MallocNanoZone"] = "0"
 
 if config.lldb_platform_url and config.cmake_sysroot and config.enable_remote:
@@ -92,6 +103,7 @@ if config.targets_to_build:
     for arch in config.targets_to_build.split(";"):
         if arch:
             config.available_features.add(arch.lower() + "-registered-target")
+
 
 def calculate_arch_features(arch_string):
     # This will add a feature such as x86, arm, mips, etc for each built
@@ -150,6 +162,9 @@ if "native" in config.available_features:
 if config.lldb_enable_python:
     config.available_features.add("python")
 
+if config.lldb_enable_dynamic_scriptinterpreters:
+    config.available_features.add("dynamic-scriptinterpreters")
+
 if getattr(config, "lldb_enable_mte", False):
     config.available_features.add("lldb-mte")
 
@@ -158,9 +173,6 @@ if config.lldb_enable_lua:
 
 if config.lldb_enable_swift:
     config.available_features.add('swift')
-
-if config.lldb_enable_lzma:
-    config.available_features.add("lzma")
 
 if shutil.which("xz") is not None:
     config.available_features.add("xz")
@@ -182,8 +194,8 @@ if config.objc_gnustep_dir:
             )
         )
 
-if config.have_dia_sdk:
-    config.available_features.add("diasdk")
+if config.enable_backtrace:
+    config.available_features.add("backtrace")
 
 if platform.system() == "Windows":
     config.environment["LLDB_USE_LLDB_SERVER"] = (
@@ -193,6 +205,26 @@ if platform.system() == "Windows":
     # escape sequences into the output stream, which breaks tests that check
     # for specific stdout/stderr content.
     config.environment["LLDB_LAUNCH_FLAG_USE_PIPES"] = "1"
+
+    # Windows has no rpath: shell-test inferiors must resolve the swiftCore
+    # they were linked against (the one in the lldb shared-library dir) first,
+    # or picking up the distribution runtime under Runtimes/ instead crashes
+    # them with STATUS_ENTRYPOINT_NOT_FOUND. %lldb itself doesn't need this:
+    # it's the distribution toolchain lldb (see helper/toolchain.py), which
+    # binds its own runtime via side-by-side assemblies.
+    win_paths = []
+    if config.llvm_shlib_dir:
+        win_paths.append(config.llvm_shlib_dir)
+    runtime_bin = getattr(config, "test_inferior_runtime_bin", "") or ""
+    if not runtime_bin:
+        sysroot = getattr(config, "cmake_sysroot", "") or ""
+        if sysroot:
+            runtime_bin = os.path.join(sysroot, "usr", "bin")
+    if runtime_bin and os.path.isdir(runtime_bin):
+        win_paths.append(runtime_bin)
+    if win_paths:
+        win_paths.append(config.environment.get("PATH", ""))
+        config.environment["PATH"] = os.path.pathsep.join(win_paths)
 
 # NetBSD permits setting dbregs either if one is root
 # or if user_set_dbregs is enabled
@@ -210,6 +242,9 @@ if platform.system() == "NetBSD" and os.geteuid() != 0:
             can_set_dbregs = False
     except subprocess.CalledProcessError:
         can_set_dbregs = False
+# OpenBSD does not let a debugger set the debug registers.
+if platform.system() == "OpenBSD":
+    can_set_dbregs = False
 if can_set_dbregs:
     config.available_features.add("dbregs-set")
 
@@ -230,6 +265,13 @@ if platform.system() == "Darwin":
             config.available_features.add("ld_new-bug")
     except:
         pass
+
+    # Prevent tests from accidentally invoking the real dsymForUUID, which can
+    # make slow network requests. Tests that need a working dsymForUUID mock
+    # should override this.
+    config.environment["LLDB_APPLE_DSYMFORUUID_EXECUTABLE"] = os.path.join(
+        os.path.dirname(config.test_source_root), "Utils", "fake-dsymForUUID.sh"
+    )
 
 # Some shell tests dynamically link with python.dll and need to know the
 # location of the Python libraries. This ensures that we use the same

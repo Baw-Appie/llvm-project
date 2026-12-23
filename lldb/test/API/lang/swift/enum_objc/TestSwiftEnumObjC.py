@@ -6,8 +6,9 @@ import lldbsuite.test.lldbutil as lldbutil
 class TestSwiftDWARFImporterC(lldbtest.TestBase):
 
     @requireNotEmbeddedSwift
-    @swiftTest
+    @swiftClangImporterTest
     @expectedFailureAll(oslist=["linux"], bugnumber="rdar://83444822")
+    @expectedFailureAll(debug_info=["pdb"])
     def test(self):
         self.build()
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(

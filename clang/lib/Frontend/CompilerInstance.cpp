@@ -12,6 +12,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticCAS.h"
@@ -54,7 +55,6 @@
 #include "clang/Serialization/SerializationDiagnostic.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CAS/ActionCache.h"
 #include "llvm/CAS/ObjectStore.h"
@@ -63,7 +63,6 @@
 #include "llvm/Support/AdvisoryLock.h"
 #include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/CrashRecoveryContext.h"
-#include "llvm/Support/Errc.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -181,8 +180,16 @@ bool CompilerInstance::createTarget() {
   // created. This complexity should be lifted elsewhere.
   getTarget().adjust(getDiagnostics(), getLangOpts(), getAuxTarget());
 
-  if (auto *Aux = getAuxTarget())
+  if (auto *Aux = getAuxTarget()) {
+    if (getLangOpts().CUDAIsDevice) {
+      // The host's alignment rules depend on its language options, such as
+      // -fclang-abi-compat. Adjust the host before the device copies them.
+      LangOptions HostLangOpts = getLangOpts();
+      HostLangOpts.CUDAIsDevice = false;
+      Aux->adjust(getDiagnostics(), HostLangOpts, &getTarget());
+    }
     getTarget().setAuxTarget(Aux);
+  }
 
   return true;
 }
@@ -200,6 +207,11 @@ void CompilerInstance::setSourceManager(
 
 void CompilerInstance::setPreprocessor(std::shared_ptr<Preprocessor> Value) {
   PP = std::move(Value);
+}
+
+IntrusiveRefCntPtr<ASTContext> CompilerInstance::getASTContextPtr() const {
+  assert(Context && "Compiler instance has no AST context!");
+  return Context;
 }
 
 void CompilerInstance::setASTContext(
@@ -494,7 +506,10 @@ void CompilerInstance::createPreprocessor(TranslationUnitKind TUKind) {
                                       /*IdentifierInfoLookup=*/nullptr,
                                       /*OwnsHeaderSearch=*/true, TUKind);
   getTarget().adjust(getDiagnostics(), getLangOpts(), getAuxTarget());
-  PP->Initialize(getTarget(), getAuxTarget());
+  if (!SharedBuiltins)
+    SharedBuiltins = std::make_shared<const Builtin::TargetBuiltins>(
+        getTarget(), getAuxTarget());
+  PP->Initialize(getTarget(), getAuxTarget(), SharedBuiltins);
 
   if (PPOpts.DetailedRecord)
     PP->createPreprocessingRecord();
@@ -581,8 +596,8 @@ void CompilerInstance::createPreprocessor(TranslationUnitKind TUKind) {
   if (GetDependencyDirectives)
     PP->setDependencyDirectivesGetter(*GetDependencyDirectives);
 
-  if (auto EC = TextEncoding::setConvertersFromOptions(PP->getTextEncoding(),
-                                                       getLangOpts()))
+  if (auto EC = TextEncoding::setConvertersFromOptions(
+          PP->getTextEncoding(), getLangOpts(), getTarget()))
     PP->getDiagnostics().Report(clang::diag::err_fe_text_encoding_config)
         << PP->getTextEncoding().getLiteralEncoding();
 }
@@ -650,8 +665,11 @@ struct ReadModuleNames : ASTReaderListener {
 class CompileCacheASTReaderHelper : public ASTReaderListener {
 public:
   CompileCacheASTReaderHelper(cas::ObjectStore &CAS, cas::ActionCache &Cache,
-                              ModuleCache &ModCache, DiagnosticsEngine &Diags)
-      : CAS(CAS), Cache(Cache), ModCache(ModCache), Diags(Diags) {}
+                              ModuleCache &ModCache,
+                              const PCHContainerReader &PCHContainerRdr,
+                              DiagnosticsEngine &Diags)
+      : CAS(CAS), Cache(Cache), ModCache(ModCache),
+        PCHContainerRdr(PCHContainerRdr), Diags(Diags) {}
 
   bool readCASFileSystemRootID(StringRef RootID, bool Complain) override;
   bool readIncludeTreeID(StringRef ID, bool Complain) override;
@@ -667,6 +685,7 @@ private:
   cas::ObjectStore &CAS;
   cas::ActionCache &Cache;
   ModuleCache &ModCache;
+  const PCHContainerReader &PCHContainerRdr;
   DiagnosticsEngine &Diags;
 };
 } // namespace
@@ -724,7 +743,7 @@ IntrusiveRefCntPtr<ASTReader> CompilerInstance::createPCHExternalASTSource(
 
   if (!ignoreCAS)
     Reader->addListener(std::make_unique<CompileCacheASTReaderHelper>(
-        CAS, Cache, ModCache, PP.getDiagnostics()));
+        CAS, Cache, ModCache, PCHContainerRdr, PP.getDiagnostics()));
 
   auto Listener = std::make_unique<ReadModuleNames>(PP);
   auto &ListenerRef = *Listener;
@@ -734,6 +753,9 @@ IntrusiveRefCntPtr<ASTReader> CompilerInstance::createPCHExternalASTSource(
   ModuleFileName ModuleFilename = ModuleFileName::makeExplicit(Path);
 
   if (PCHBuffer) {
+    // The in-memory module cache holds AST files extracted from their
+    // container.
+    PCHBuffer = PCHContainerRdr.ExtractPCH(std::move(PCHBuffer));
     off_t PCHBufferSize = PCHBuffer->getBufferSize();
     Reader->getModuleManager().getModuleCache().getInMemoryModuleCache().addPCM(
         Path, std::move(PCHBuffer), PCHBufferSize, /*ModTime=*/0);
@@ -822,38 +844,37 @@ CompilerInstance::createCodeCompletionConsumer(Preprocessor &PP,
   return new PrintingCodeCompleteConsumer(Opts, OS);
 }
 
-static void loadAPINotesFromIncludeTree(cas::ObjectStore &DB,
-                                        api_notes::APINotesManager &APINotes,
-                                        DiagnosticsEngine &Diags,
-                                        StringRef IncludeTreeRootID) {
+static std::optional<SmallVector<StringRef, 2>>
+getAPINotesFromIncludeTree(cas::ObjectStore &DB, DiagnosticsEngine &Diags,
+                           StringRef IncludeTreeRootID) {
   Expected<llvm::cas::CASID> RootID = DB.parseID(IncludeTreeRootID);
   if (!RootID) {
     llvm::consumeError(RootID.takeError());
     Diags.Report(diag::err_cas_cannot_parse_include_tree_id)
         << IncludeTreeRootID;
-    return;
+    return std::nullopt;
   }
   std::optional<llvm::cas::ObjectRef> Ref = DB.getReference(*RootID);
   if (!Ref) {
     Diags.Report(diag::err_cas_missing_include_tree_id) << IncludeTreeRootID;
-    return;
+    return std::nullopt;
   }
   auto Root = cas::IncludeTreeRoot::get(DB, *Ref);
   if (!Root) {
     consumeError(Root.takeError());
     Diags.Report(diag::err_cas_missing_include_tree_id) << IncludeTreeRootID;
-    return;
+    return std::nullopt;
   }
   auto Notes = Root->getAPINotes();
   if (!Notes) {
     consumeError(Notes.takeError());
     Diags.Report(diag::err_cas_cannot_load_api_notes_include_tree)
         << IncludeTreeRootID;
-    return;
+    return std::nullopt;
   }
+  SmallVector<StringRef, 2> Buffers;
   if (!*Notes)
-    return;
-  std::vector<StringRef> Buffers;
+    return Buffers;
 
   if (auto E = (*Notes)->forEachAPINotes([&](StringRef Buffer) {
         Buffers.push_back(Buffer);
@@ -862,10 +883,30 @@ static void loadAPINotesFromIncludeTree(cas::ObjectStore &DB,
     consumeError(std::move(E));
     Diags.Report(diag::err_cas_cannot_load_api_notes_include_tree)
         << IncludeTreeRootID;
-    return;
+    return std::nullopt;
   }
+  return Buffers;
+}
 
-  APINotes.loadCurrentModuleAPINotesFromBuffer(Buffers);
+static void loadAPINotesFromIncludeTree(cas::ObjectStore &DB,
+                                        api_notes::APINotesManager &APINotes,
+                                        DiagnosticsEngine &Diags,
+                                        StringRef IncludeTreeRootID) {
+  if (auto Buffers = getAPINotesFromIncludeTree(DB, Diags, IncludeTreeRootID))
+    APINotes.loadCurrentModuleAPINotesFromBuffer(*Buffers);
+}
+
+static std::optional<SmallVector<StringRef, 2>>
+getModuleAPINotesFromPCM(CompilerInstance &CI, const Module &TopLevelModule) {
+  const ModuleFileKey *Key = TopLevelModule.getASTFileKey();
+  auto Reader = CI.getASTReader();
+  if (!Key || !Reader)
+    return std::nullopt;
+  auto *MF = Reader->getModuleManager().lookup(*Key);
+  if (!MF || MF->IncludeTreeID.empty())
+    return std::nullopt;
+  return getAPINotesFromIncludeTree(CI.getOrCreateObjectStore(),
+                                    CI.getDiagnostics(), MF->IncludeTreeID);
 }
 
 void CompilerInstance::createSema(TranslationUnitKind TUKind,
@@ -875,6 +916,10 @@ void CompilerInstance::createSema(TranslationUnitKind TUKind,
 
   // Set up API notes.
   TheSema->APINotes.setSwiftVersion(getAPINotesOpts().SwiftVersion);
+
+  if (!getFrontendOpts().ModuleLoadIgnoreCAS)
+    TheSema->APINotes.setImportedModuleAPINotesLoader(
+        [this](const Module &M) { return getModuleAPINotesFromPCM(*this, M); });
 
   // If we're building a module and are supposed to load API notes,
   // notify the API notes manager.
@@ -1352,7 +1397,7 @@ void CompilerInstance::LoadRequestedPlugins() {
 
   // Load and store pass plugins for the back-end.
   for (const std::string &Path : getCodeGenOpts().PassPlugins) {
-    if (auto PassPlugin = llvm::PassPlugin::Load(Path)) {
+    if (auto PassPlugin = llvm::PassPlugin::load(Path)) {
       PassPlugins.emplace_back(std::make_unique<llvm::PassPlugin>(*PassPlugin));
     } else {
       getDiagnostics().Report(diag::err_fe_unable_to_load_plugin)
@@ -1372,6 +1417,18 @@ void CompilerInstance::LoadRequestedPlugins() {
   }
 }
 
+bool CompilerInstance::parseLLVMArgs(raw_ostream *Errs) {
+  const std::vector<std::string> &LLVMArgs = getFrontendOpts().LLVMArgs;
+  if (LLVMArgs.empty())
+    return true;
+  SmallVector<const char *> Args = {"clang (LLVM option parsing)"};
+  for (const std::string &Arg : LLVMArgs)
+    Args.push_back(Arg.c_str());
+  return llvm::cl::parseCommandLineOptions(LibraryOptions, Args,
+                                           /*Overview=*/"", Errs,
+                                           &getVirtualFileSystem());
+}
+
 /// Determine the appropriate source input kind based on language
 /// options.
 static Language getLanguageFromOptions(const LangOptions &LangOpts) {
@@ -1387,6 +1444,7 @@ static Language getLanguageFromOptions(const LangOptions &LangOpts) {
 std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
     SourceLocation ImportLoc, StringRef ModuleName, FrontendInputFile Input,
     StringRef OriginalModuleMapFile, StringRef ModuleFileName,
+    ArrayRef<std::string> DirectoryDependencies,
     std::optional<ThreadSafeCloneConfig> ThreadSafeConfig) {
   // Construct a compiler invocation for creating this module.
   auto Invocation = std::make_shared<CompilerInvocation>(getInvocation());
@@ -1406,6 +1464,17 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
                    return HSOpts.ModulesIgnoreMacros.contains(
                        llvm::CachedHashString(MacroDef.split('=').first));
                  });
+  HSOpts.ModulesIgnoreMacros.clear();
+
+  // Remove any search paths that are explicitly ignored by the module.
+  // They aren't supposed to affect how the module is built anyway.
+  if (!HSOpts.ModulesIgnoreSearchPaths.empty())
+    llvm::erase_if(HSOpts.UserEntries,
+                   [&HSOpts](const HeaderSearchOptions::Entry &E) {
+                     return HSOpts.ModulesIgnoreSearchPaths.contains(
+                         llvm::CachedHashString(E.Path));
+                   });
+  HSOpts.ModulesIgnoreSearchPaths.clear();
 
   // If the original compiler invocation had -fmodule-name, pass it through.
   Invocation->getLangOpts().ModuleName =
@@ -1426,7 +1495,6 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
   // Force implicitly-built modules to hash the content of the module file.
   HSOpts.ModulesHashContent = true;
   FrontendOpts.Inputs = {std::move(Input)};
-  FrontendOpts.MayEmitDiagnosticsAfterProcessingSourceFiles = false;
   // Clear `IndexUnitOutputPath`. Otherwise the unit for the pcm will be named
   // after the primary source file, and will be overwritten when that file's
   // unit is finally written.
@@ -1459,6 +1527,10 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
       std::move(Invocation), getPCHContainerOperations(), std::move(ModCache));
   auto &Instance = *InstancePtr;
 
+  // The module build has the same targets as this instance, so it can use
+  // the same builtins.
+  Instance.SharedBuiltins = SharedBuiltins;
+
   auto &Inv = Instance.getInvocation();
 
   if (CAS)
@@ -1489,11 +1561,18 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
   Instance.createSourceManager();
   SourceManager &SourceMgr = Instance.getSourceManager();
 
+  // Note that this module is part of the module build stack, so that we
+  // can detect cycles in the module graph.
   if (ThreadSafeConfig) {
-    // Detecting cycles in the module graph is responsibility of the client.
+    // The import locations belong to the source managers of other instances,
+    // which this one may outlive and which other threads may be using. Only
+    // keep the module names.
+    for (const auto &Entry : getSourceManager().getModuleBuildStack())
+      SourceMgr.pushModuleBuildStack(
+          Entry.first, FullSourceLoc(SourceLocation(), SourceMgr));
+    SourceMgr.pushModuleBuildStack(ModuleName,
+                                   FullSourceLoc(SourceLocation(), SourceMgr));
   } else {
-    // Note that this module is part of the module build stack, so that we
-    // can detect cycles in the module graph.
     SourceMgr.setModuleBuildStack(getSourceManager().getModuleBuildStack());
     SourceMgr.pushModuleBuildStack(
         ModuleName, FullSourceLoc(ImportLoc, getSourceManager()));
@@ -1501,6 +1580,11 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
 
   // Make a copy for the new instance.
   Instance.FailedModules = FailedModules;
+
+  // An inferred framework is built from module map text printed by this
+  // instance rather than by repeating the inference, so directories the
+  // inference enumerated (its Frameworks subdirectory) are only known here.
+  Instance.setInheritedDirectoryDependencies(DirectoryDependencies);
 
   if (GetDependencyDirectives)
     Instance.GetDependencyDirectives =
@@ -1624,8 +1708,11 @@ CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
       !Instance.getFrontendOpts().AllowPCMWithCompilerErrors)
     return nullptr;
 
+  // PCMs don't need to be null-terminated. Since the buffer typically has no
+  // spare capacity, adding the terminator would reallocate and copy it.
   return std::make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(Buffer), Instance.getFrontendOpts().OutputFile);
+      std::move(Buffer), Instance.getFrontendOpts().OutputFile,
+      /*RequiresNullTerminator=*/false);
 }
 
 static OptionalFileEntryRef getPublicModuleMap(FileEntryRef File,
@@ -1689,7 +1776,7 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompile(
         ImportLoc, ModuleName,
         FrontendInputFile(ModuleMapFilePath, IK, IsSystem),
         ModMap.getModuleMapFileForUniquing(Module)->getName(), ModuleFileName,
-        std::move(ThreadSafeConfig));
+        Module->getDirectoryDependencies(), std::move(ThreadSafeConfig));
   }
 
   // FIXME: We only need to fake up an input file here as a way of
@@ -1707,7 +1794,7 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompile(
       ImportLoc, ModuleName,
       FrontendInputFile(FakeModuleMapFile, IK, +Module->IsSystem),
       ModMap.getModuleMapFileForUniquing(Module)->getName(), ModuleFileName,
-      std::move(ThreadSafeConfig));
+      Module->getDirectoryDependencies(), std::move(ThreadSafeConfig));
 
   std::unique_ptr<llvm::MemoryBuffer> ModuleMapBuffer =
       llvm::MemoryBuffer::getMemBufferCopy(InferredModuleMapContent);
@@ -1787,15 +1874,17 @@ static bool compileModuleImpl(CompilerInstance &ImportingInstance,
 
   off_t Size;
   time_t ModTime;
-  std::error_code EC = ImportingInstance.getModuleCache().write(
-      ModuleFileName, *Buffer, Size, ModTime);
-  if (EC) {
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Written =
+      ImportingInstance.getModuleCache().write(
+          ModuleFileName, std::move(Buffer), Size, ModTime);
+  if (!Written) {
     ImportingInstance.getDiagnostics().Report(ModuleNameLoc,
                                               diag::err_module_not_written)
-        << Module->Name << ModuleFileName << EC.message()
+        << Module->Name << ModuleFileName << Written.getError().message()
         << SourceRange(ImportLoc, ModuleNameLoc);
     return false;
   }
+  Buffer = std::move(*Written);
 
   // The module is built successfully, we can update its timestamp now.
   if (ImportingInstance.getPreprocessor()
@@ -1805,15 +1894,11 @@ static bool compileModuleImpl(CompilerInstance &ImportingInstance,
     ImportingInstance.getModuleCache().updateModuleTimestamp(ModuleFileName);
   }
 
-  // This isn't strictly necessary, but it's more efficient to extract the AST
-  // file (which may be wrapped in an object file) now rather than doing so
-  // repeatedly in the readers.
-  const PCHContainerReader &Rdr = ImportingInstance.getPCHContainerReader();
-  StringRef ExtractedBuffer = Rdr.ExtractPCH(*Buffer);
-  // FIXME: Avoid the copy here by having InMemoryModuleCache accept both the
-  // owning buffer and the StringRef.
-  Buffer = llvm::MemoryBuffer::getMemBufferCopy(ExtractedBuffer);
-
+  // Readers use the module cache's view of the written PCM. Extracting the AST
+  // file (which may be wrapped in an object file) isn't strictly necessary, but
+  // it's more efficient to do so now rather than repeatedly in the readers.
+  Buffer =
+      ImportingInstance.getPCHContainerReader().ExtractPCH(std::move(Buffer));
   ImportingInstance.getModuleCache().getInMemoryModuleCache().addBuiltPCM(
       ModuleFileName, std::move(Buffer), Size, ModTime);
 
@@ -2068,7 +2153,7 @@ void CompilerInstance::createASTReader() {
   if (!FEOpts.ModuleLoadIgnoreCAS)
     TheASTReader->addListener(std::make_unique<CompileCacheASTReaderHelper>(
         getOrCreateObjectStore(), getOrCreateActionCache(), getModuleCache(),
-        getDiagnostics()));
+        getPCHContainerReader(), getDiagnostics()));
 }
 
 bool CompilerInstance::loadModuleFile(
@@ -2172,7 +2257,8 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
   // Search for a module with the given name.
   HeaderSearch &HS = PP->getHeaderSearchInfo();
   Module *M =
-      HS.lookupModule(ModuleName, ImportLoc, true, !IsInclusionDirective);
+      HS.lookupModule(ModuleName, /*AllowSearch=*/true,
+                      /*AllowExtraModuleMapSearch=*/!IsInclusionDirective);
 
   // Check for any configuration macros that have changed. This is done
   // immediately before potentially building a module in case this module
@@ -2239,7 +2325,8 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
 
     // A prebuilt module is indexed as a ModuleFile; the Module does not exist
     // until the first call to ReadAST.  Look it up now.
-    M = HS.lookupModule(ModuleName, ImportLoc, true, !IsInclusionDirective);
+    M = HS.lookupModule(ModuleName, /*AllowSearch=*/true,
+                        /*AllowExtraModuleMapSearch=*/!IsInclusionDirective);
 
     // Check whether M refers to the file in the prebuilt module path.
     if (M && M->getASTFileKey() &&
@@ -2365,8 +2452,8 @@ CompilerInstance::loadModule(SourceLocation ImportLoc,
   } else if (ModuleName == getLangOpts().CurrentModule) {
     // This is the module we're building.
     Module = PP->getHeaderSearchInfo().lookupModule(
-        ModuleName, ImportLoc, /*AllowSearch*/ true,
-        /*AllowExtraModuleMapSearch*/ !IsInclusionDirective);
+        ModuleName, /*AllowSearch=*/true,
+        /*AllowExtraModuleMapSearch=*/!IsInclusionDirective);
 
     // Config macros do not need to be checked here for two reasons.
     // * This will always be textual inclusion, and thus the config macros
@@ -2378,7 +2465,8 @@ CompilerInstance::loadModule(SourceLocation ImportLoc,
   } else if (getPreprocessorOpts().SingleModuleParseMode) {
     // This mimics how findOrCompileModuleAndReadAST() finds the module.
     Module = getPreprocessor().getHeaderSearchInfo().lookupModule(
-        ModuleName, ImportLoc, true, !IsInclusionDirective);
+        ModuleName, /*AllowSearch=*/true,
+        /*AllowExtraModuleMapSearch=*/!IsInclusionDirective);
     if (Module) {
       if (PPCallbacks *PPCb = getPreprocessor().getPPCallbacks())
         PPCb->moduleLoadSkipped(Module);
@@ -2435,8 +2523,9 @@ CompilerInstance::loadModule(SourceLocation ImportLoc,
 
       ModuleFileName FileName;
       // If there is a modulemap module or prebuilt module, load it.
-      if (PP->getHeaderSearchInfo().lookupModule(PrivateModule, ImportLoc, true,
-                                                 !IsInclusionDirective) ||
+      if (PP->getHeaderSearchInfo().lookupModule(
+              PrivateModule, /*AllowSearch=*/true,
+              /*AllowExtraModuleMapSearch=*/!IsInclusionDirective) ||
           selectModuleSource(nullptr, PrivateModule, FileName, BuiltModules,
                              PP->getHeaderSearchInfo()) != MS_ModuleNotFound)
         Sub = loadModule(ImportLoc, PrivPath, Visibility, IsInclusionDirective);
@@ -2719,11 +2808,11 @@ void CompilerInstance::setExternalSemaSource(
   ExternalSemaSrc = std::move(ESS);
 }
 
-static bool addCachedModuleFileToInMemoryCache(StringRef Path,
-                                               cas::ObjectStore &CAS,
-                                               cas::ObjectRef Object,
-                                               ModuleCache &ModCache,
-                                               DiagnosticsEngine &Diags) {
+static bool
+addCachedModuleFileToInMemoryCache(StringRef Path, cas::ObjectStore &CAS,
+                                   cas::ObjectRef Object, ModuleCache &ModCache,
+                                   const PCHContainerReader &PCHContainerRdr,
+                                   DiagnosticsEngine &Diags) {
   // FIXME: We wait to materialize each module file before proceeding, which
   // introduces latency for a network CAS. Instead we should collect all the
   // module keys and materialize them concurrently using \c getProxyFuture, for
@@ -2744,7 +2833,8 @@ static bool addCachedModuleFileToInMemoryCache(StringRef Path,
     return false;
   }
 
-  auto Buf = OutputProxy->getMemoryBuffer();
+  // The in-memory module cache holds AST files extracted from their container.
+  auto Buf = PCHContainerRdr.ExtractPCH(OutputProxy->getMemoryBuffer());
   size_t BufSize = Buf->getBufferSize();
   time_t ModTime = 0;
   ModCache.getInMemoryModuleCache().addPCM(
@@ -2755,7 +2845,7 @@ static bool addCachedModuleFileToInMemoryCache(StringRef Path,
 static bool addCachedModuleFileToInMemoryCacheFromKey(
     StringRef Path, StringRef CacheKey, StringRef Provider,
     cas::ObjectStore &CAS, cas::ActionCache &Cache, ModuleCache &ModCache,
-    DiagnosticsEngine &Diags) {
+    const PCHContainerReader &PCHContainerRdr, DiagnosticsEngine &Diags) {
   auto ID = CAS.parseID(CacheKey);
   if (!ID) {
     Diags.Report(diag::err_cas_unloadable_module)
@@ -2813,14 +2903,13 @@ static bool addCachedModuleFileToInMemoryCacheFromKey(
   }
 
   return addCachedModuleFileToInMemoryCache(Path, CAS, Output->Object, ModCache,
-                                            Diags);
+                                            PCHContainerRdr, Diags);
 }
 
-static bool addCachedModuleFileToInMemoryCacheFromID(StringRef Filename,
-                                                     cas::ObjectStore &CAS,
-                                                     StringRef CASID,
-                                                     ModuleCache &ModCache,
-                                                     DiagnosticsEngine &Diags) {
+static bool addCachedModuleFileToInMemoryCacheFromID(
+    StringRef Filename, cas::ObjectStore &CAS, StringRef CASID,
+    ModuleCache &ModCache, const PCHContainerReader &PCHContainerRdr,
+    DiagnosticsEngine &Diags) {
   auto ID = CAS.parseID(CASID);
   if (!ID) {
     Diags.Report(diag::err_cas_unloadable_module)
@@ -2836,7 +2925,7 @@ static bool addCachedModuleFileToInMemoryCacheFromID(StringRef Filename,
   }
 
   return addCachedModuleFileToInMemoryCache(Filename, CAS, *ModuleRef, ModCache,
-                                            Diags);
+                                            PCHContainerRdr, Diags);
 }
 
 bool CompilerInstance::addCachedModuleFile(StringRef Path, StringRef CASID,
@@ -2844,11 +2933,12 @@ bool CompilerInstance::addCachedModuleFile(StringRef Path, StringRef CASID,
   if (IsKey)
     return addCachedModuleFileToInMemoryCacheFromKey(
         Path, CASID, Provider, getOrCreateObjectStore(),
-        getOrCreateActionCache(), getModuleCache(), getDiagnostics());
+        getOrCreateActionCache(), getModuleCache(), getPCHContainerReader(),
+        getDiagnostics());
 
   return addCachedModuleFileToInMemoryCacheFromID(
       Path, getOrCreateObjectStore(), CASID, getModuleCache(),
-      getDiagnostics());
+      getPCHContainerReader(), getDiagnostics());
 }
 
 bool CompileCacheASTReaderHelper::readModuleCacheKey(StringRef ModuleName,
@@ -2856,14 +2946,15 @@ bool CompileCacheASTReaderHelper::readModuleCacheKey(StringRef ModuleName,
                                                      StringRef CacheKey) {
   // FIXME: add name/path of the importing module?
   return addCachedModuleFileToInMemoryCacheFromKey(
-      Filename, CacheKey, "imported module", CAS, Cache, ModCache, Diags);
+      Filename, CacheKey, "imported module", CAS, Cache, ModCache,
+      PCHContainerRdr, Diags);
 }
 
 bool CompileCacheASTReaderHelper::readModuleCASID(StringRef ModuleName,
                                                   StringRef Filename,
                                                   StringRef CASID) {
-  return addCachedModuleFileToInMemoryCacheFromID(Filename, CAS, CASID,
-                                                  ModCache, Diags);
+  return addCachedModuleFileToInMemoryCacheFromID(
+      Filename, CAS, CASID, ModCache, PCHContainerRdr, Diags);
 }
 
 /// Verify that ID is in the CAS. Otherwise the module cache probably was

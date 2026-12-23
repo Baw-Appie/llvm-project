@@ -21,8 +21,8 @@ import os
 
 class TestSwiftieFormatting(TestBase):
     @requireNotEmbeddedSwift
-    @skipUnlessDarwin
-    @swiftTest
+    @requireObjCFoundation
+    @swiftClangImporterTest
     def test_swiftie_formatting(self):
         """Test that data formatters honor Swift conventions"""
         self.build()

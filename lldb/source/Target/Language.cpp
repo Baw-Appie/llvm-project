@@ -6,30 +6,28 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <array>
+#include <atomic>
 #include <functional>
-#include <map>
-#include <mutex>
 
 #include "lldb/Target/Language.h"
 
 #include "lldb/Core/PluginManager.h"
+#include "lldb/Interpreter/OptionGroupLanguageExpression.h"
 #include "lldb/Interpreter/OptionValueProperties.h"
-#include "lldb/Symbol/CompileUnit.h"
 #include "lldb/Symbol/SymbolFile.h"
 #include "lldb/Symbol/TypeList.h"
-#include "lldb/Symbol/VariableList.h"
 #include "lldb/Target/Target.h"
 #include "lldb/Utility/Stream.h"
+#include "lldb/Version/Version.h"
 
+#include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/Dwarf.h"
-#include "llvm/Support/Threading.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace lldb;
 using namespace lldb_private;
 using namespace lldb_private::formatters;
-
-typedef std::unique_ptr<Language> LanguageUP;
-typedef std::map<lldb::LanguageType, LanguageUP> LanguagesMap;
 
 #define LLDB_PROPERTIES_language
 #include "TargetProperties.inc"
@@ -60,48 +58,8 @@ bool LanguageProperties::GetEnableFilterForLineBreakpoints() const {
       idx, g_language_properties[idx].default_uint_value != 0);
 }
 
-static LanguagesMap &GetLanguagesMap() {
-  static LanguagesMap *g_map = nullptr;
-  static llvm::once_flag g_initialize;
-
-  llvm::call_once(g_initialize, [] {
-    g_map = new LanguagesMap(); // NOTE: INTENTIONAL LEAK due to global
-                                // destructor chain
-  });
-
-  return *g_map;
-}
-static std::mutex &GetLanguagesMutex() {
-  static std::mutex *g_mutex = nullptr;
-  static llvm::once_flag g_initialize;
-
-  llvm::call_once(g_initialize, [] {
-    g_mutex = new std::mutex(); // NOTE: INTENTIONAL LEAK due to global
-                                // destructor chain
-  });
-
-  return *g_mutex;
-}
-
 Language *Language::FindPlugin(lldb::LanguageType language) {
-  std::lock_guard<std::mutex> guard(GetLanguagesMutex());
-  LanguagesMap &map(GetLanguagesMap());
-  auto iter = map.find(language), end = map.end();
-  if (iter != end)
-    return iter->second.get();
-
-  Language *language_ptr = nullptr;
-
-  for (auto create_callback : PluginManager::GetLanguageCreateCallbacks()) {
-    language_ptr = create_callback(language);
-
-    if (language_ptr) {
-      map[language] = std::unique_ptr<Language>(language_ptr);
-      return language_ptr;
-    }
-  }
-
-  return nullptr;
+  return PluginManager::GetLanguageInstance(language);
 }
 
 Language *Language::FindPlugin(llvm::StringRef file_path) {
@@ -126,35 +84,50 @@ Language *Language::FindPlugin(LanguageType language,
   return result;
 }
 
+Language *
+Language::FindPluginForManglingScheme(Mangled::ManglingScheme scheme) {
+  // Mangled calls this for every name it demangles, so avoid the lock in
+  // FindPlugin(). Language instances are never destroyed, and the language of
+  // a scheme never changes, so the plugin can be cached once it's found.
+  static std::array<std::atomic<Language *>, Mangled::g_num_mangling_schemes>
+      g_plugins;
+  if (scheme >= g_plugins.size())
+    return nullptr;
+  if (Language *language = g_plugins[scheme].load(std::memory_order_acquire))
+    return language;
+
+  lldb::LanguageType language_type =
+      Mangled::GetLanguageForManglingScheme(scheme);
+  if (language_type == eLanguageTypeUnknown)
+    return nullptr;
+  Language *language = FindPlugin(language_type);
+  if (language)
+    g_plugins[scheme].store(language, std::memory_order_release);
+  return language;
+}
+
 void Language::ForEach(
     llvm::function_ref<IterationAction(Language *)> callback) {
-  // If we want to iterate over all languages, we first have to complete the
-  // LanguagesMap.
-  static llvm::once_flag g_initialize;
-  llvm::call_once(g_initialize, [] {
-    for (unsigned lang = eLanguageTypeUnknown; lang < eNumLanguageTypes;
-         ++lang) {
-      FindPlugin(static_cast<lldb::LanguageType>(lang));
-    }
-  });
-
-  // callback may call a method in Language that attempts to acquire the same
-  // lock (such as Language::ForEach or Language::FindPlugin). To avoid a
-  // deadlock, we do not use callback while holding the lock.
-  std::vector<Language *> loaded_plugins;
-  {
-    std::lock_guard<std::mutex> guard(GetLanguagesMutex());
-    LanguagesMap &map(GetLanguagesMap());
-    for (const auto &entry : map) {
-      if (entry.second)
-        loaded_plugins.push_back(entry.second.get());
-    }
-  }
-
-  for (auto *lang : loaded_plugins) {
-    if (callback(lang) == IterationAction::Stop)
+  for (Language *language : PluginManager::GetAllLanguageInstances()) {
+    if (callback(language) == IterationAction::Stop)
       break;
   }
+}
+
+std::string Language::GetVersionWithLanguageInfo() {
+  std::string version;
+  llvm::raw_string_ostream os(version);
+  os << lldb_private::GetVersion();
+  llvm::StringSet<> plugin_names;
+  ForEach([&](Language *language) {
+    if (!plugin_names.insert(language->GetPluginName()).second)
+      return IterationAction::Continue;
+    std::string info = language->GetVersionInfo();
+    if (!info.empty())
+      os << '\n' << info;
+    return IterationAction::Continue;
+  });
+  return version;
 }
 
 llvm::Expected<LanguageType>
@@ -225,6 +198,18 @@ std::vector<FormattersMatchCandidate>
 Language::GetPossibleFormattersMatches(ValueObject &valobj,
                                        lldb::DynamicValueType use_dynamic) {
   return {};
+}
+
+std::vector<LanguageType>
+Language::GetFormatterLanguages(LanguageType language) const {
+  if (language == GetLanguageType())
+    return {language};
+  return {};
+}
+
+std::unique_ptr<OptionGroupLanguageExpression>
+Language::CreateExpressionOptions() {
+  return nullptr;
 }
 
 struct language_name_pair {
@@ -403,6 +388,20 @@ bool Language::LanguageIsCFamily(LanguageType language) {
   }
 }
 
+bool Language::LanguageIsFortran(LanguageType language) {
+  switch (language) {
+  case eLanguageTypeFortran77:
+  case eLanguageTypeFortran90:
+  case eLanguageTypeFortran95:
+  case eLanguageTypeFortran03:
+  case eLanguageTypeFortran08:
+  case eLanguageTypeFortran18:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool Language::LanguageIsPascal(LanguageType language) {
   switch (language) {
   case eLanguageTypePascal83:
@@ -410,6 +409,10 @@ bool Language::LanguageIsPascal(LanguageType language) {
   default:
     return false;
   }
+}
+
+bool Language::LanguageIsRust(LanguageType language) {
+  return language == eLanguageTypeRust;
 }
 
 LanguageType Language::GetPrimaryLanguage(LanguageType language) {
@@ -541,11 +544,11 @@ Language::GetFormatterPrefixSuffix(llvm::StringRef type_hint) {
 }
 
 bool Language::DemangledNameContainsPath(llvm::StringRef path,
-                                         ConstString demangled) const {
+                                         llvm::StringRef demangled) const {
   // The base implementation does a simple contains comparision:
   if (path.empty())
     return false;
-  return demangled.GetStringRef().contains(path);
+  return demangled.contains(path);
 }
 
 DumpValueObjectOptions::DeclPrintingHelper Language::GetDeclPrintingHelper() {
@@ -645,164 +648,3 @@ void llvm::format_provider<lldb::LanguageType>::format(
   OS << Language::GetNameForLanguageType(language);
 }
 
-// BEGIN SWIFT
-// Implement LanguageCPlusPlus::GetParentNameIfClosure and upstream this.
-// rdar://152321823
-
-/// If `sc` represents a "closure"-like function (according to
-/// Language::GetParentNameIfClosure), returns sc.function and all parent
-/// functions up to and including the first non-closure-like function. If `sc`
-/// is not a closure, or if the query does not make sense for `language`,
-/// returns a list containing only sc.function.
-static llvm::SmallVector<Function *>
-GetParentFunctionsWhileClosure(const SymbolContext &sc,
-                               const Language &language) {
-  // The algorithm below terminates on the assumption that
-  // `GetParentNameIfClosure` produces an empty string when composing that
-  // function with itself enough times. For safety, define an upper limit.
-  constexpr auto upper_limit = 8;
-
-  llvm::SmallVector<Function *> parents;
-  Function *root = sc.function;
-  if (root == nullptr)
-    return parents;
-
-  parents.push_back(root);
-  for (int idx = 0; idx < upper_limit; idx++) {
-    std::string parent = language.GetParentNameIfClosure(*root);
-    if (parent.empty())
-      break;
-
-    // Find the enclosing function, if it exists.
-    SymbolContextList sc_list;
-    std::vector<Module::LookupInfo> lookup_info =
-        Module::LookupInfo::MakeLookupInfos(
-            ConstString(parent), lldb::FunctionNameType::eFunctionNameTypeFull,
-            lldb::eLanguageTypeSwift);
-    sc.module_sp->FindFunctions(lookup_info, CompilerDeclContext(),
-                                ModuleFunctionSearchOptions(), sc_list);
-    if (sc_list.GetSize() != 1 || sc_list[0].function == nullptr)
-      break;
-    parents.push_back(sc_list[0].function);
-    root = sc_list[0].function;
-  }
-  return parents;
-}
-
-/// Scans the line table of `function` looking for the first entry whose line
-/// number is `line_number`. If no such entry is found, returns the entry
-/// closest to but after `line_number`.
-static std::optional<Address> FindAddressForLineNumber(Function &function,
-                                                       uint32_t line_number) {
-  CompileUnit *cu = function.GetCompileUnit();
-  LineTable *line_table = cu ? cu->GetLineTable() : nullptr;
-  if (line_table == nullptr)
-    return std::nullopt;
-
-  // Get the first line entry for this function.
-  AddressRange func_range = function.GetAddressRanges().front();
-  uint32_t first_entry_idx;
-  {
-    LineEntry first_line_entry;
-    line_table->FindLineEntryByAddress(func_range.GetBaseAddress(),
-                                       first_line_entry, &first_entry_idx);
-  }
-
-  LineEntry best_match;
-  for (uint32_t entry_idx = first_entry_idx; entry_idx < line_table->GetSize();
-       entry_idx++) {
-    LineEntry next_line;
-    line_table->GetLineEntryAtIndex(entry_idx, next_line);
-
-    // Stop if this entry is outside the range of `function`.
-    Address base_addr = next_line.range.GetBaseAddress();
-    if (!func_range.ContainsFileAddress(base_addr))
-      break;
-
-    // Stop on an exact match.
-    if (next_line.line == line_number) {
-      best_match = next_line;
-      break;
-    }
-
-    // Otherwise, keep track of the best match so far.
-    if (next_line.line > line_number && next_line.line < best_match.line)
-      best_match = next_line;
-  }
-
-  return best_match.range.GetBaseAddress();
-}
-
-/// Given a list of functions, returns a map: Function -> VariableList
-/// containing local variables of each function.
-static std::map<Function *, VariableList>
-GetFuncToLocalVariablesMap(llvm::ArrayRef<Function *> funcs) {
-  std::map<Function *, VariableList> map;
-  for (Function *function : funcs) {
-    VariableList &variable_list = map[function];
-    Block &block = function->GetBlock(true /*can_create=*/);
-    block.AppendBlockVariables(
-        true /*can_create=*/, true /*get_child_block_variables=*/,
-        true /*stop_if_child_block_is_inlined_function=*/,
-        [](Variable *v) { return true; }, &variable_list);
-  }
-  return map;
-}
-
-/// Returns the first line associated with `function`.
-static uint32_t GetLineNumberForFunction(Function &function) {
-  SupportFileNSP func_decl_file_nsp = std::make_shared<SupportFile>();
-  uint32_t line_num = 0;
-  function.GetStartLineSourceInfo(func_decl_file_nsp, line_num);
-  return line_num;
-}
-
-/// Checks if `var` is in scope inside `function` at line `line_number`.
-/// If this check can't be done, a best-effort comparison of:
-///    line_number >= var.line_number
-/// is performed.
-static bool IsVariableInScopeAtLine(uint32_t line_number,
-                                    std::optional<Address> line_addr,
-                                    Variable &var) {
-  auto fallback_line_comp = [&] {
-    return line_number >= var.GetDeclaration().GetLine();
-  };
-
-  if (!line_addr)
-    return fallback_line_comp();
-
-  Block *defining_block = line_addr->CalculateSymbolContextBlock();
-  if (defining_block)
-    return var.IsInScope(*defining_block, *line_addr);
-  return fallback_line_comp();
-}
-
-Function *Language::FindParentOfClosureWithVariable(
-    llvm::StringRef variable_name, const SymbolContext &closure_sc) const {
-  llvm::SmallVector<Function *> function_chain =
-      GetParentFunctionsWhileClosure(closure_sc, *this);
-  if (function_chain.empty())
-    return nullptr;
-
-  std::map<Function *, VariableList> func_to_locals =
-      GetFuncToLocalVariablesMap(function_chain);
-
-  llvm::ArrayRef<Function *> children =
-      llvm::ArrayRef(function_chain).drop_back();
-  llvm::ArrayRef<Function *> parents =
-      llvm::ArrayRef(function_chain).drop_front();
-
-  for (auto [parent, child] : llvm::zip_equal(parents, children)) {
-    VariableList &parent_variables = func_to_locals[parent];
-    uint32_t child_line_number = GetLineNumberForFunction(*child);
-    std::optional<Address> parent_line_addr =
-        FindAddressForLineNumber(*parent, child_line_number);
-
-    for (const VariableSP &var : parent_variables)
-      if (var->GetName() == variable_name &&
-          IsVariableInScopeAtLine(child_line_number, parent_line_addr, *var))
-        return parent;
-  }
-  return nullptr;
-}
-// END SWIFT

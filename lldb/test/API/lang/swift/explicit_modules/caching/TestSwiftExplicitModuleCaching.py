@@ -7,16 +7,15 @@ class TestSwiftExplicitModuleCaching(TestBase):
 
     # Don't run ClangImporter tests if Clangimporter is disabled.
     @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
-    @skipIf(setting=('symbols.swift-precise-compiler-invocation', 'false'))
     @skipUnlessDarwin
-    @swiftTest
+    @swiftClangImporterTest
     def test(self):
         self.build()
         target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
             self, "break here", lldb.SBFileSpec('main.swift')
         )
         log = self.getBuildArtifact("types.log")
-        self.expect('log enable lldb types symbols -f "%s"' % log)
+        self.expect('log enable lldb types symbol -f "%s"' % log)
         self.expect("expression obj", DATA_TYPES_DISPLAYED_CORRECTLY,
                     substrs=["b ="])
 

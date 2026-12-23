@@ -9,16 +9,44 @@
 # See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
 #
 # ------------------------------------------------------------------------------
-import lldbsuite.test.lldbinline as lldbinline
+import lldb
+from lldbsuite.test.lldbtest import *
 from lldbsuite.test.decorators import *
+import lldbsuite.test.lldbutil as lldbutil
 
-lldbinline.MakeInlineTest(
-    __file__,
-    globals(),
-    decorators=[
-        swiftTest,
-        skipEmbeddedSwiftOnLinux,
-        skipIf(oslist=["macosx"], bugnumber="rdar://26051759"),
-        skipEmbeddedSwiftOnWindows 
-    ],
-)
+
+class TestSwiftLocalClosureTypes(TestBase):
+
+    @swiftTest
+    @skipEmbeddedSwiftOnLinux
+    @skipEmbeddedSwiftOnWindows
+    def test(self):
+        """Test that a struct declared inside a closure can be inspected"""
+        self.build()
+        _, process, thread, _ = lldbutil.run_to_source_breakpoint(
+            self, "break here", lldb.SBFileSpec("main.swift"))
+        frame = thread.GetFrameAtIndex(0)
+        s = frame.FindVariable("s")
+        lldbutil.check_variable(self, s.GetChildMemberWithName("i"), value="777")
+        s = frame.EvaluateExpression("s")
+        self.assertSuccess(s.GetError())
+        lldbutil.check_variable(self, s.GetChildMemberWithName("i"), value="777")
+
+        frame = self.continue_to(process, "break in first closure")
+        s = frame.FindVariable("s")
+        lldbutil.check_variable(self, s.GetChildMemberWithName("i"), value="1")
+
+        frame = self.continue_to(process, "break in second closure")
+        s = frame.FindVariable("s")
+        lldbutil.check_variable(self, s.GetChildMemberWithName("a"), value="2")
+        lldbutil.check_variable(self, s.GetChildMemberWithName("b"), value="3")
+
+        frame = self.continue_to(process, "break in nested closure")
+        t = frame.FindVariable("t")
+        lldbutil.check_variable(self, t.GetChildMemberWithName("k"), value="4")
+
+    def continue_to(self, process, marker):
+        threads = lldbutil.continue_to_source_breakpoint(
+            self, process, marker, lldb.SBFileSpec("main.swift"))
+        self.assertEqual(len(threads), 1)
+        return threads[0].GetFrameAtIndex(0)

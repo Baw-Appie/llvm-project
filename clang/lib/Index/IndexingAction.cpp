@@ -13,6 +13,7 @@
 #include "IndexingContext.h"
 #include "clang/AST/DeclGroup.h"
 #include "clang/Basic/PathRemapper.h"
+#include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Frontend/FrontendDiagnostic.h"
@@ -552,7 +553,7 @@ public:
           [&](serialization::ModuleFile &Mod) -> bool {
             bool isSystemMod = false;
             if (Mod.isModule()) {
-              if (auto *M = HS.lookupModule(Mod.ModuleName, SourceLocation(),
+              if (auto *M = HS.lookupModule(Mod.ModuleName,
                                             /*AllowSearch=*/false))
                 isSystemMod = M->IsSystem;
             }
@@ -794,7 +795,7 @@ void IndexRecordActionBase::finish(CompilerInstance &CI) {
     RootFile = SM.getFileEntryRefForID(SM.getMainFileID());
   }
   if (isModuleGeneration) {
-    UnitMod = HS.lookupModule(CI.getLangOpts().CurrentModule, SourceLocation(),
+    UnitMod = HS.lookupModule(CI.getLangOpts().CurrentModule,
                               /*AllowSearch=*/false);
   }
 
@@ -875,20 +876,27 @@ static void writeUnitData(const CompilerInstance &CI,
   bool WithoutUnitName = !IndexPcms;
   DepProvider.visitModuleImports(CI, [&](serialization::ModuleFile &Mod,
                                          bool isSystemMod) {
-    Module *UnitMod = HS.lookupModule(Mod.ModuleName, Mod.ImportLoc,
-                                      /*AllowSearch=*/false);
+    Module *UnitMod = HS.lookupModule(Mod.ModuleName, /*AllowSearch=*/false);
     UnitWriter.addASTFileDependency(Mod, isSystemMod, UnitMod, WithoutUnitName);
     if (Mod.isModule() && IndexPcms) {
       produceIndexDataForModuleFile(Mod, CI, IndexOpts, RecordOpts, UnitWriter);
     }
   });
 
+  // Sort by FileID so records are emitted in a deterministic order.
+  using RecordIterator = decltype(Recorder.record_begin());
+  SmallVector<std::pair<FileID, RecordIterator>> Records;
+  for (RecordIterator It = Recorder.record_begin(), End = Recorder.record_end();
+       It != End; ++It)
+    Records.emplace_back(It->first, It);
+  llvm::stable_sort(Records, [](const auto &LHS, const auto &RHS) {
+    return LHS.first < RHS.first;
+  });
+
   ClangIndexRecordWriter RecordWriter(
       CI.getASTContext(), CI.getFrontendOpts().IndexStoreCompress, RecordOpts);
-  for (auto I = Recorder.record_begin(), E = Recorder.record_end(); I != E;
-       ++I) {
-    FileID FID = I->first;
-    const FileIndexRecord &Rec = *I->second;
+  for (auto &[FID, Record] : Records) {
+    const FileIndexRecord &Rec = *Record->second;
     OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID);
     std::string RecordFile;
     std::string Error;
@@ -964,8 +972,7 @@ public:
     HeaderSearch &HS = CI.getPreprocessor().getHeaderSearchInfo();
     for (auto *Mod : ModFile.Imports) {
       bool isSystemMod = false;
-      if (auto *M = HS.lookupModule(Mod->ModuleName, Mod->ImportLoc,
-                                    /*AllowSearch=*/false))
+      if (auto *M = HS.lookupModule(Mod->ModuleName, /*AllowSearch=*/false))
         isSystemMod = M->IsSystem;
       if (!isSystemMod || RecordOpts.RecordSystemDependencies)
         visitor(*Mod, isSystemMod);
@@ -984,7 +991,7 @@ static void indexModule(serialization::ModuleFile &Mod,
   StringRef SysrootPath = CI.getHeaderSearchOpts().Sysroot;
   HeaderSearch &HS = CI.getPreprocessor().getHeaderSearchInfo();
   Module *UnitMod =
-      HS.lookupModule(Mod.ModuleName, Mod.ImportLoc, /*AllowSearch=*/false);
+      HS.lookupModule(Mod.ModuleName, /*AllowSearch=*/false);
 
   IndexDataRecorder Recorder;
   IndexingContext IndexCtx(IndexOpts, Recorder);

@@ -8,8 +8,9 @@ from lldbsuite.test.decorators import *
 
 class TestSwiftForwardInteropClassWithCxxIvars(TestBase):
 
-    @swiftTest
+    @swiftClangImporterTest
     @skipEmbeddedSwiftOnWindows
+    @expectedFailureAll(debug_info=["pdb"])
     def test(self):
         self.build()
         

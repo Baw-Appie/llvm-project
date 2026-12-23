@@ -91,12 +91,6 @@ class SwiftEnumDescriptor;
 namespace lldb_private {
 class LLDBExplicitSwiftModuleLoader;
 
-namespace plugin {
-namespace dwarf {
-class DWARFASTParser;
-} // namespace dwarf
-} // namespace plugin
-
 struct SourceModule;
 class SwiftASTContext;
 class ClangExternalASTSourceCallbacks;
@@ -203,13 +197,6 @@ public:
   SwiftASTContext();
 #endif
 
-  /// Create a SwiftASTContext from a Module.  This context is used
-  /// for frame variable and uses ClangImporter options specific to
-  /// this lldb::Module.  The optional target is necessary when
-  /// creating a module-specific scratch context.
-  static lldb::TypeSystemSP
-  CreateInstance(lldb::LanguageType language, Module &module,
-                 TypeSystemSwiftTypeRef &typeref_typesystem);
   /// Create a SwiftASTContextForExpressions taylored to a specific symbol
   /// context.
   static lldb::TypeSystemSP
@@ -369,6 +356,11 @@ public:
   llvm::Expected<swift::ModuleDecl &> GetModule(const FileSpec &module_spec);
   llvm::Expected<swift::ModuleDecl &> ImportStdlib();
 
+  /// Return an error if the stdlib has been loaded but is unusable. The type
+  /// checker relies on declarations from the stdlib and may crash without
+  /// them.
+  llvm::Error CheckStdlib() const;
+
   void CacheModule(std::string module_name, swift::ModuleDecl *module);
 
   /// Call this after the search paths are set up, it will find the module given
@@ -519,12 +511,14 @@ public:
   bool HasClangImporterErrors() const;
 
   void AddDiagnostic(lldb::Severity severity, llvm::StringRef message);
-  void RaiseFatalError(std::string msg) const { m_fatal_errors = Status(msg); }
+  void RaiseFatalError(std::string msg) const;
   static bool HasFatalErrors(swift::ASTContext *ast_context);
   bool HasFatalErrors() const {
     return m_logged_fatal_error || m_fatal_errors.Fail() ||
-           HasFatalErrors(m_ast_context_up.get());
+           HasFatalErrors(m_ast_context_up.get()) ||
+           HasClangModuleLoaderFatalFailure();
   }
+  bool HasClangModuleLoaderFatalFailure() const;
 
   /// Return only fatal errors.
   Status GetFatalErrors() const;
@@ -603,18 +597,15 @@ public:
 
   bool IsFixedSize(CompilerType compiler_type);
 
-  plugin::dwarf::DWARFASTParser *GetDWARFParser() override;
-
   // CompilerDecl functions
-  ConstString DeclGetName(void *opaque_decl) override {
-    return ConstString("");
-  }
+  std::string DeclGetName(void *opaque_decl) override { return {}; }
 
   // CompilerDeclContext functions
 
   std::vector<CompilerDecl>
-  DeclContextFindDeclByName(void *opaque_decl_ctx, ConstString name,
-                            const bool ignore_imported_decls) override {
+  DeclContextFindDeclByName(void *opaque_decl_ctx, llvm::StringRef name,
+                            const bool ignore_imported_decls,
+                            CompilerContextKind kinds) override {
     return {};
   }
 
@@ -697,13 +688,13 @@ public:
 
   // Accessors
 
-  ConstString GetTypeName(lldb::opaque_compiler_type_t type,
+  std::string GetTypeName(lldb::opaque_compiler_type_t type,
                           bool BaseOnly) override;
 
-  ConstString GetDisplayTypeName(lldb::opaque_compiler_type_t type,
+  std::string GetDisplayTypeName(lldb::opaque_compiler_type_t type,
                                  const SymbolContext *sc) override;
 
-  ConstString GetMangledTypeName(lldb::opaque_compiler_type_t type) override;
+  std::string GetMangledTypeName(lldb::opaque_compiler_type_t type) override;
 
   uint32_t GetTypeInfo(lldb::opaque_compiler_type_t type,
                        CompilerType *pointee_or_element_clang_type) override;
@@ -768,14 +759,11 @@ public:
                                uint32_t *bitfield_bit_size_ptr,
                                bool *is_bitfield_ptr) override;
 
-  llvm::Expected<CompilerType> GetChildCompilerTypeAtIndex(
-      lldb::opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
-      bool transparent_pointers, bool omit_empty_base_classes,
-      bool ignore_array_bounds, std::string &child_name,
-      uint32_t &child_byte_size, int32_t &child_byte_offset,
-      uint32_t &child_bitfield_bit_size, uint32_t &child_bitfield_bit_offset,
-      bool &child_is_base_class, bool &child_is_deref_of_parent,
-      ValueObject *valobj, uint64_t &language_flags) override;
+  llvm::Expected<ChildTypeInfo>
+  GetChildAtIndex(lldb::opaque_compiler_type_t type, ExecutionContext *exe_ctx,
+                  size_t idx, bool transparent_pointers,
+                  bool omit_empty_base_classes, bool ignore_array_bounds,
+                  ValueObject *valobj) override;
 
   // Lookup a child member given a name. This function will match member names
   // only and will descend into "clang_type" children in search for the first
@@ -891,6 +879,9 @@ public:
   bool IsImportedType(lldb::opaque_compiler_type_t type,
                       CompilerType *original_type = nullptr) override;
 
+  bool IsForeignReferenceType(lldb::opaque_compiler_type_t type) override;
+  bool IsCFType(lldb::opaque_compiler_type_t type) override;
+
   CompilerType GetReferentType(lldb::opaque_compiler_type_t type) override;
   CompilerType GetStaticSelfType(lldb::opaque_compiler_type_t type) override;
 
@@ -936,6 +927,10 @@ protected:
       const SymbolContext &sc, lldb::ProcessSP process_sp,
       llvm::SmallVectorImpl<swift::AttributedImport<swift::ImportedModule>>
           *modules);
+
+  /// Write the state of the stdlib and the files it was loaded from to the
+  /// health log.
+  void LogStdlibState();
 
   /// This map uses the string value of ConstStrings as the key, and the
   /// TypeBase
@@ -1141,7 +1136,7 @@ public:
 
   PersistentExpressionState *GetPersistentExpressionState() override;
 
-  void ModulesDidLoad(ModuleList &module_list);
+  void ModulesDidLoad(ModuleList &module_list) override;
 
   typedef llvm::StringMap<swift::AttributedImport<swift::ImportedModule>>
       HandLoadedModuleSet;

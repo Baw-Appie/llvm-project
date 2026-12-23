@@ -106,6 +106,20 @@ struct not_a_c99_fam {
   struct bar *non_c99_fam[0] __counted_by(count); // expected-error {{'counted_by' on arrays only applies to C99 flexible array members}}
 };
 
+// A flexible array member that isn't the last field is rejected as such, not
+// by counted_by.
+struct fam_not_last {
+  int count;
+  // FIXME: In late-parse mode the attribute is applied after the record's
+  // fields are checked, so the type in the diagnostic doesn't have it yet.
+  // This will be addressed once the new late-parsing approach lands. See
+  // https://github.com/llvm/llvm-project/issues/166411.
+  // immediate-error@+2{{flexible array member 'fam' with type 'struct bar *[] __counted_by(count)' (aka 'struct bar *[]') is not at the end of struct}}
+  // late-error@+1{{flexible array member 'fam' with type 'struct bar *[]' is not at the end of struct}}
+  struct bar *fam[] __counted_by(count);
+  int x; // expected-note {{next field declaration is here}}
+};
+
 struct annotated_with_anon_struct {
   unsigned long flags;
   struct {
@@ -173,26 +187,71 @@ struct has_annotated_VLA {
   char buffer[] __counted_by(count);
 };
 
+// TO_UPSTREAM(BoundsSafety) ON
 struct buffer_of_structs_with_unnannotated_vla {
   int count;
-  // Treating this as a warning is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // expected-error@+1{{'counted_by' should not be applied to an array with element of unknown size because 'struct has_unannotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
+  struct has_unannotated_VLA Arr[] __counted_by(count);
+};
+struct buffer_of_structs_with_annotated_vla {
+  int count;
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // expected-error@+1{{'counted_by' should not be applied to an array with element of unknown size because 'struct has_annotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
+  struct has_annotated_VLA Arr[] __counted_by(count);
+};
+struct buffer_of_const_structs_with_annotated_vla {
+  int count;
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // Make sure the `const` qualifier is printed when printing the element type.
+  // expected-error@+1{{'counted_by' should not be applied to an array with element of unknown size because 'const struct has_annotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
+  const struct has_annotated_VLA Arr[] __counted_by(count);
+};
+
+// Test downgrade
+#pragma clang diagnostic push
+#pragma clang diagnostic warning "-Wbounds-safety-counted-by-elt-type-unknown-size"
+struct buffer_of_structs_with_unnannotated_vla_downgrade {
+  int count;
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE A HARD ERROR**.
   // expected-warning@+1{{'counted_by' should not be applied to an array with element of unknown size because 'struct has_unannotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
   struct has_unannotated_VLA Arr[] __counted_by(count);
 };
 
-
-struct buffer_of_structs_with_annotated_vla {
+struct buffer_of_structs_with_annotated_vla_downgrade {
   int count;
-  // Treating this as a warning is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE A HARD ERROR**.
   // expected-warning@+1{{'counted_by' should not be applied to an array with element of unknown size because 'struct has_annotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
   struct has_annotated_VLA Arr[] __counted_by(count);
 };
 
-struct buffer_of_const_structs_with_annotated_vla {
+struct buffer_of_const_structs_with_annotated_vla_downgrade {
   int count;
-  // Treating this as a warning is a temporary fix for existing attribute adopters. It **SHOULD BE AN ERROR**.
+  // Treating this as a warning (defaults as error) is a temporary fix for existing attribute adopters. It **SHOULD BE A HARD ERROR**.
   // Make sure the `const` qualifier is printed when printing the element type.
   // expected-warning@+1{{'counted_by' should not be applied to an array with element of unknown size because 'const struct has_annotated_VLA' is a struct type with a flexible array member. This will be an error in a future compiler version}}
   const struct has_annotated_VLA Arr[] __counted_by(count);
 };
 
+// Test suppression
+#pragma clang diagnostic pop
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wbounds-safety-counted-by-elt-type-unknown-size"
+struct buffer_of_structs_with_unnannotated_vla_suppressed {
+  int count;
+  struct has_unannotated_VLA Arr[] __counted_by(count);
+};
+
+struct buffer_of_structs_with_annotated_vla_suppressed {
+  int count;
+  struct has_annotated_VLA Arr[] __counted_by(count);
+};
+
+struct buffer_of_const_structs_with_annotated_vla_suppressed {
+  int count;
+  const struct has_annotated_VLA Arr[] __counted_by(count);
+};
+
+#pragma clang diagnostic pop
+
+// TO_UPSTREAM(BoundsSafety) OFF

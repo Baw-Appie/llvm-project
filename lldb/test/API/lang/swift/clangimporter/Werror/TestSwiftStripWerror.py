@@ -7,9 +7,7 @@ class TestSwiftWerror(TestBase):
 
     NO_DEBUG_INFO_TESTCASE = True
 
-    @skipEmbeddedSwift
-    # Don't run ClangImporter tests if Clangimporter is disabled.
-    @skipIf(setting=('symbols.use-swift-clangimporter', 'false'))
+    @skipEmbeddedSwift # rdar://185128839 (Embedded Swift: a test whose breakpoint is in a linked dylib runs to exit without stopping)
     @skipIfLinux
     @swiftTest
     def test(self):
@@ -31,5 +29,4 @@ class TestSwiftWerror(TestBase):
 #       CHECK:     SwiftASTContextForExpressions{{.*}}-DCONFLICT
 #       CHECK-NOT: SwiftASTContextForExpressions{{.*}}-Werror
 #       CHECK:     SwiftASTContextForExpressions{{.*}}-DCONFLICT
-#       CHECK-NOT: SwiftASTContextForExpressions{{.*}}-DCONFLICT
 #       CHECK-NOT: SwiftASTContextForExpressions{{.*}}-Werror

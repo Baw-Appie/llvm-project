@@ -5,8 +5,9 @@ import lldbsuite.test.lldbutil as lldbutil
 
 
 class TestSwiftGenericFunction(lldbtest.TestBase):
-    @skipEmbeddedSwift
+    @skipEmbeddedSwiftOnWindows
     @swiftTest
+    @skipIf(debug_info=["pdb"])
     def test(self):
         """Test display of generic function names"""
         self.build()
@@ -25,7 +26,10 @@ class TestSwiftGenericFunction(lldbtest.TestBase):
         stream = lldb.SBStream()
         bkpt.GetLocationAtIndex(0).GetDescription(stream, 1)
         desc = stream.GetData()
-        self.assertIn("C.f<T>(_:_:)", desc)
+        if self.isEmbeddedSwift():
+            self.assertIn("specialized C.f<Int>(_:_:)", desc)
+        else:
+            self.assertIn("C.f<T>(_:_:)", desc)
 
         # Demangling only:
         fs = target.FindFunctions("f")

@@ -17,10 +17,12 @@
 #include "SwiftMetadataCache.h"
 
 #include "Plugins/ExpressionParser/Swift/SwiftPersistentExpressionState.h"
+#include "Plugins/Language/Swift/LogChannelSwift.h"
 #include "Plugins/LanguageRuntime/Swift/SwiftTask.h"
-#include "Plugins/Process/Utility/RegisterContext_x86.h"
+#include "Plugins/ObjectFile/wasm/WasmAddress.h"
 #include "Plugins/TypeSystem/Clang/TypeSystemClang.h"
 #include "Plugins/TypeSystem/Swift/SwiftDemangle.h"
+#include "Register/Arch/RegisterContext_x86.h"
 #include "Utility/ARM64_DWARF_Registers.h"
 #include "lldb/Breakpoint/StoppointCallbackContext.h"
 #include "lldb/Core/Debugger.h"
@@ -29,6 +31,9 @@
 #include "lldb/Core/Progress.h"
 #include "lldb/Core/Section.h"
 #include "lldb/DataFormatters/StringPrinter.h"
+#include "lldb/Expression/DWARFExpression.h"
+#include "lldb/Host/Host.h"
+#include "lldb/Host/HostInfo.h"
 #include "lldb/Host/OptionParser.h"
 #include "lldb/Host/SafeMachO.h"
 #include "lldb/Interpreter/CommandInterpreter.h"
@@ -39,6 +44,7 @@
 #include "lldb/Symbol/FuncUnwinders.h"
 #include "lldb/Symbol/Function.h"
 #include "lldb/Symbol/VariableList.h"
+#include "lldb/Target/MemoryRegionInfo.h"
 #include "lldb/Target/Process.h"
 #include "lldb/Target/RegisterContext.h"
 #include "lldb/Target/UnwindLLDB.h"
@@ -69,10 +75,12 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatAdapters.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Memory.h"
 #include "llvm/Support/raw_ostream.h"
+#include <limits>
 #include <optional>
 
 // FIXME: we should not need this
@@ -105,16 +113,16 @@ static ConstString GetStandardLibraryName(Process &process) {
   // This result needs to be stored in the constructor.
   PlatformSP platform_sp(process.GetTarget().GetPlatform());
   if (platform_sp)
-    return platform_sp->GetFullNameForDylib(
-        ConstString(SwiftLanguageRuntime::GetStandardLibraryBaseName()));
+    return ConstString(platform_sp->GetFullNameForDylib(
+        SwiftLanguageRuntime::GetStandardLibraryBaseName()));
   return {};
 }
 
 static ConstString GetConcurrencyLibraryName(Process &process) {
   PlatformSP platform_sp = process.GetTarget().GetPlatform();
   if (platform_sp)
-    return platform_sp->GetFullNameForDylib(
-        ConstString(SwiftLanguageRuntime::GetConcurrencyLibraryBaseName()));
+    return ConstString(platform_sp->GetFullNameForDylib(
+        SwiftLanguageRuntime::GetConcurrencyLibraryBaseName()));
   return {};
 }
 
@@ -157,7 +165,8 @@ static bool IsStaticSwiftRuntime(Module &image) {
 
 static bool IsStaticSwiftConcurrency(Module &image) {
   static const ConstString task_switch_symbol("swift_task_switch");
-  return image.FindFirstSymbolWithNameAndType(task_switch_symbol);
+  return image.FindFirstSymbolWithNameAndType(task_switch_symbol,
+                                              eSymbolTypeCode);
 }
 
 /// \return the Swift or Objective-C runtime found in the loaded images.
@@ -225,6 +234,7 @@ ModuleSP SwiftLanguageRuntime::FindConcurrencyModule(Process &process) {
 // swift/stdlib/public/Concurrency/Debug.h.
 static constexpr uint32_t g_concurrency_version_mask = 0x00FFFFFF;
 static constexpr uint32_t g_concurrency_storage_kind_shift = 24;
+static constexpr uint8_t g_concurrency_storage_kind_deferred_mask = 0x80;
 
 static std::optional<uint32_t>
 FindConcurrencyVersionWord(Process &process, Module &concurrency_module) {
@@ -245,40 +255,75 @@ FindConcurrencyVersionWord(Process &process, Module &concurrency_module) {
   return version_word;
 }
 
-llvm::Expected<lldb::offset_t>
-SwiftLanguageRuntime::FindAsyncTaskNameOffset(Process &process) {
-  ModuleSP concurrency_module = FindConcurrencyModule(process);
+/// Reads the pointer-sized value of the concurrency debug variable `name`.
+static llvm::Expected<uint64_t>
+ReadConcurrencyABIConfiguration(Process &process, StringRef name) {
+  ModuleSP concurrency_module =
+      SwiftLanguageRuntime::FindConcurrencyModule(process);
   if (!concurrency_module)
     return llvm::createStringError("could not load _Concurrency module");
 
-  const Symbol *offset_symbol =
-      concurrency_module->FindFirstSymbolWithNameAndType(
-          ConstString("_swift_concurrency_debug_asyncTaskNameOffset"));
-  if (!offset_symbol)
-    return llvm::createStringError(
-        "_swift_concurrency_debug_asyncTaskNameOffset symbol not found");
+  const Symbol *symbol =
+      concurrency_module->FindFirstSymbolWithNameAndType(ConstString(name));
+  if (!symbol)
+    return llvm::createStringErrorV("{0} symbol not found", name);
 
-  addr_t offset_symbol_addr =
-      offset_symbol->GetLoadAddress(&process.GetTarget());
-  if (offset_symbol_addr == LLDB_INVALID_ADDRESS)
-    return llvm::createStringError(
-        "_swift_concurrency_debug_asyncTaskNameOffset has no load address");
+  addr_t symbol_addr = symbol->GetLoadAddress(&process.GetTarget());
+  if (symbol_addr == LLDB_INVALID_ADDRESS)
+    return llvm::createStringErrorV("{0} has no load address", name);
 
   Status status;
-  uint64_t name_fragment_offset = process.ReadUnsignedIntegerFromMemory(
-      offset_symbol_addr, process.GetAddressByteSize(), /*fail_value=*/0,
-      status);
+  uint64_t value = process.ReadUnsignedIntegerFromMemory(
+      symbol_addr, process.GetAddressByteSize(), /*fail_value=*/0, status);
   if (!status.Success())
     return status.takeError();
-  if (name_fragment_offset == 0)
-    return llvm::createStringError(
-        "_swift_concurrency_debug_asyncTaskNameOffset is 0");
-  return name_fragment_offset;
+  if (value == 0)
+    return llvm::createStringErrorV("{0} is 0", name);
+  return value;
 }
 
-std::optional<uint32_t>
-SwiftLanguageRuntime::FindConcurrencyDebugVersion(Process &process) {
-  ModuleSP concurrency_module = FindConcurrencyModule(process);
+/// Like ReadConcurrencyABIConfiguration, caching the value in `cache`. Failures
+/// are not cached: the concurrency runtime may not be loaded yet.
+static llvm::Expected<uint64_t>
+ReadCachedConcurrencyABIConfiguration(Process &process, StringRef name,
+                                      std::mutex &mutex,
+                                      std::optional<uint64_t> &cache) {
+  std::lock_guard<std::mutex> guard(mutex);
+  if (cache)
+    return *cache;
+  llvm::Expected<uint64_t> value =
+      ReadConcurrencyABIConfiguration(process, name);
+  if (value)
+    cache = *value;
+  return value;
+}
+
+llvm::Expected<lldb::offset_t>
+SwiftLanguageRuntime::FindAsyncTaskNameOffset(Process &process) {
+  constexpr llvm::StringLiteral name =
+      "_swift_concurrency_debug_asyncTaskNameOffset";
+  SwiftLanguageRuntime *runtime = Get(&process);
+  if (!runtime)
+    return ReadConcurrencyABIConfiguration(process, name);
+  return ReadCachedConcurrencyABIConfiguration(
+      process, name, runtime->m_concurrency_debug_values_mutex,
+      runtime->m_async_task_name_offset);
+}
+
+llvm::Expected<lldb::offset_t>
+SwiftLanguageRuntime::FindAsyncTaskSize(Process &process) {
+  constexpr llvm::StringLiteral name = "_swift_concurrency_debug_asyncTaskSize";
+  SwiftLanguageRuntime *runtime = Get(&process);
+  if (!runtime)
+    return ReadConcurrencyABIConfiguration(process, name);
+  return ReadCachedConcurrencyABIConfiguration(
+      process, name, runtime->m_concurrency_debug_values_mutex,
+      runtime->m_async_task_size);
+}
+
+static std::optional<uint32_t> ReadConcurrencyDebugVersion(Process &process) {
+  ModuleSP concurrency_module =
+      SwiftLanguageRuntime::FindConcurrencyModule(process);
   if (!concurrency_module)
     return {};
   std::optional<uint32_t> version_word =
@@ -286,6 +331,22 @@ SwiftLanguageRuntime::FindConcurrencyDebugVersion(Process &process) {
   if (!version_word)
     return {};
   return *version_word & g_concurrency_version_mask;
+}
+
+std::optional<uint32_t>
+SwiftLanguageRuntime::FindConcurrencyDebugVersion(Process &process) {
+  SwiftLanguageRuntime *runtime = Get(&process);
+  if (!runtime)
+    return ReadConcurrencyDebugVersion(process);
+  std::lock_guard<std::mutex> guard(runtime->m_concurrency_debug_values_mutex);
+  if (runtime->m_concurrency_debug_version)
+    return runtime->m_concurrency_debug_version;
+  std::optional<uint32_t> version = ReadConcurrencyDebugVersion(process);
+  // Failures and version 0 (no version symbol) are not cached: either may come
+  // from a lookup made before the concurrency runtime was loaded.
+  if (version && *version != 0)
+    runtime->m_concurrency_debug_version = version;
+  return version;
 }
 
 static std::optional<lldb::addr_t>
@@ -297,7 +358,9 @@ FindSymbolForSwiftObject(Process &process, RuntimeKind runtime_kind,
     // Don't diagnose a missing Objective-C runtime on platforms that
     // don't have one.
     if (runtime_kind == RuntimeKind::ObjC) {
-      auto *obj_file = target.GetExecutableModule()->GetObjectFile();
+      // A Wasm target attached through a stub has no executable.
+      ModuleSP exe_module_sp = target.GetExecutableModule();
+      auto *obj_file = exe_module_sp ? exe_module_sp->GetObjectFile() : nullptr;
       bool have_objc_interop =
           obj_file && obj_file->GetPluginName() == "mach-o";
       if (!have_objc_interop)
@@ -340,6 +403,47 @@ DeriveStorageKind(uint32_t concurrency_version, uint8_t storage_kind_raw) {
   return CurrentTaskStorageKind{storage_kind_raw};
 }
 
+/// The load address of the symbol `name`, looked up in every image loaded in
+/// the target.
+static std::optional<addr_t> FindSymbolLoadAddress(Target &target,
+                                                   StringRef name) {
+  SymbolContextList symbols;
+  target.GetImages().FindSymbolsWithNameAndType(ConstString(name),
+                                                eSymbolTypeAny, symbols);
+
+  SymbolContext context;
+  for (size_t index = 0; index < symbols.GetSize(); ++index) {
+    if (!symbols.GetContextAtIndex(index, context) || !context.symbol ||
+        context.symbol->GetType() == eSymbolTypeUndefined)
+      continue;
+
+    addr_t symbol_addr = context.symbol->GetLoadAddress(&target);
+    if (symbol_addr != LLDB_INVALID_ADDRESS)
+      return symbol_addr;
+  }
+  return std::nullopt;
+}
+
+static std::optional<CurrentTaskStorageKind>
+FindDeferredStorageKind(Process &process, uint32_t concurrency_version) {
+  std::optional<addr_t> kind_addr = FindSymbolLoadAddress(
+      process.GetTarget(),
+      "_swift_concurrency_debug_current_task_storage_kind");
+  if (!kind_addr)
+    return std::nullopt;
+
+  Status error;
+  uint64_t storage_kind_raw = process.ReadUnsignedIntegerFromMemory(
+      *kind_addr, /*width=*/4, /*fail_value=*/0, error);
+  if (error.Fail() || storage_kind_raw > std::numeric_limits<uint8_t>::max())
+    return std::nullopt;
+
+  uint8_t concrete_storage_kind = static_cast<uint8_t>(storage_kind_raw);
+  if (concrete_storage_kind & g_concurrency_storage_kind_deferred_mask)
+    return std::nullopt;
+  return DeriveStorageKind(concurrency_version, concrete_storage_kind);
+}
+
 SwiftLanguageRuntime::ConcurrencyInfo
 SwiftLanguageRuntime::FindConcurrencyInfo(Process &process) {
   ModuleSP concurrency_module = FindConcurrencyModule(process);
@@ -352,8 +456,19 @@ SwiftLanguageRuntime::FindConcurrencyInfo(Process &process) {
     return {};
 
   uint32_t version = *version_word & g_concurrency_version_mask;
-  uint8_t storage_kind = *version_word >> g_concurrency_storage_kind_shift;
-  return {version, DeriveStorageKind(version, storage_kind), concurrency_module};
+  uint8_t storage_kind_raw = *version_word >> g_concurrency_storage_kind_shift;
+  std::optional<CurrentTaskStorageKind> storage_kind;
+  if (version < 3)
+    return {version, DeriveStorageKind(version, storage_kind_raw), concurrency_module};
+
+  // The deferred flag intentionally overrides any storage_kind possibly defined
+  // in `storage_kind_raw`.
+  if (storage_kind_raw & g_concurrency_storage_kind_deferred_mask) {
+    storage_kind = FindDeferredStorageKind(process, version);
+  } else {
+    storage_kind = DeriveStorageKind(version, storage_kind_raw);
+  }
+  return {version, storage_kind, concurrency_module};
 }
 
 static lldb::BreakpointResolverSP
@@ -423,8 +538,18 @@ ThreadSafeReflectionContext SwiftLanguageRuntime::GetReflectionContext() {
 void SwiftLanguageRuntime::ProcessModulesToAdd() {
   // A snapshot of the modules to be processed. This is necessary because
   // AddModuleToReflectionContext may recursively call into this function again.
+  std::vector<lldb::ModuleWP> deferred;
+  {
+    std::lock_guard<std::mutex> guard(m_modules_to_add_mutex);
+    deferred.swap(m_modules_to_add);
+  }
+
+  // Modules the target has dropped in the meantime have expired, and are of no
+  // interest to the reflection context.
   ModuleList modules_to_add_snapshot;
-  modules_to_add_snapshot.Swap(m_modules_to_add);
+  for (const lldb::ModuleWP &module_wp : deferred)
+    if (ModuleSP module_sp = module_wp.lock())
+      modules_to_add_snapshot.Append(module_sp);
 
   if (modules_to_add_snapshot.IsEmpty())
     return;
@@ -497,12 +622,12 @@ void SwiftLanguageRuntime::SetupReflection() {
   SetupSwiftError();
 
   auto &target = GetProcess().GetTarget();
-  auto exe_module = target.GetExecutableModule();
 
   auto *log = GetLog(LLDBLog::Types);
-  if (!exe_module) {
-    LLDB_LOGF(log, "%s: Failed to get executable module",
-              LLVM_PRETTY_FUNCTION);
+  // Wait for an image, not an executable: a Wasm target attached through a
+  // stub has none.
+  if (target.GetImages().IsEmpty()) {
+    LLDB_LOGF(log, "%s: Target has no images", LLVM_PRETTY_FUNCTION);
     m_initialized_reflection_ctx = false;
     return;
   }
@@ -511,19 +636,14 @@ void SwiftLanguageRuntime::SetupReflection() {
   const char *objc_interop_msg =
       objc_interop ? "with Objective-C interopability" : "Swift only";
 
-  auto &triple = exe_module->GetArchitecture().GetTriple();
+  auto &triple = target.GetArchitecture().GetTriple();
   uint32_t ptr_size = m_process->GetAddressByteSize();
-  // FIXME: We should have a way to support a mixed embedded/regular swift
-  // program, as embedded swift is a per CU property. rdar://183664838
-  auto flavor = target.IsEmbeddedSwift()
-                    ? swift::Mangle::ManglingFlavor::Embedded
-                    : swift::Mangle::ManglingFlavor::Default;
   LLDB_LOG(log, "Initializing a {0}-bit reflection context ({1}) for \"{2}\"",
            ptr_size * 8, triple.str(), objc_interop_msg);
   if (ptr_size == 4 || ptr_size == 8)
     m_reflection_ctx = ReflectionContextInterface::CreateReflectionContext(
         ptr_size, this->GetMemoryReader(), objc_interop,
-        GetSwiftMetadataCache(), flavor);
+        GetSwiftMetadataCache());
   if (!m_reflection_ctx)
     LLDB_LOG(log, "Could not initialize reflection context for \"{0}\"",
              triple.str());
@@ -588,14 +708,27 @@ SwiftLanguageRuntime::CreateInstance(Process *process,
 SwiftLanguageRuntime::SwiftLanguageRuntime(Process &process)
     : LanguageRuntime(&process) {
   Target &target = m_process->GetTarget();
-  m_modules_to_add.Append(target.GetImages());
+  DeferModules(target.GetImages());
   RegisterSwiftFrameRecognizers(GetProcess());
+}
+
+void SwiftLanguageRuntime::DeferModules(const ModuleList &modules) {
+  std::lock_guard<std::mutex> guard(m_modules_to_add_mutex);
+  modules.ForEach([&](const ModuleSP &module_sp) -> IterationAction {
+    if (!module_sp)
+      return IterationAction::Continue;
+    for (const lldb::ModuleWP &deferred : m_modules_to_add)
+      if (deferred.lock() == module_sp)
+        return IterationAction::Continue;
+    m_modules_to_add.push_back(module_sp);
+    return IterationAction::Continue;
+  });
 }
 
 void SwiftLanguageRuntime::ModulesDidLoad(const ModuleList &module_list) {
   // The modules will be lazily processed on the next call to
   // GetReflectionContext.
-  m_modules_to_add.AppendIfNeeded(module_list);
+  DeferModules(module_list);
   // This could be done more efficiently with a better reflection API.
   m_conformances.clear();
 }
@@ -635,7 +768,7 @@ bool SwiftLanguageRuntime::AddJitObjectFileToReflectionContext(
         // group suffix).
         for (auto section : *obj_file.GetSectionList()) {
           JITSection *jit_section = llvm::dyn_cast<JITSection>(section.get());
-          if (jit_section && section->GetName().AsCString(nullptr) == section_name) {
+          if (jit_section && section->GetName() == section_name) {
             DataExtractor extractor;
             auto section_size = section->GetSectionData(extractor);
             if (!section_size) {
@@ -675,7 +808,7 @@ bool SwiftLanguageRuntime::AddJitObjectFileToReflectionContext(
           if (!llvm::isa<JITSection>(section.get()))
             continue;
           llvm::StringRef section_base_name =
-              section->GetName().GetStringRef().split('$').first;
+              section->GetName().split('$').first;
           if (section_base_name != base_name)
             continue;
           lldb::addr_t start = section->GetFileAddress();
@@ -763,7 +896,7 @@ std::optional<uint32_t> SwiftLanguageRuntime::AddObjectFileToReflectionContext(
     auto section_iter =
         llvm::find_if(segment->GetChildren(), [&](auto section) {
           return obj_file_format->sectionContainsReflectionData(
-              section->GetName().GetStringRef());
+              section->GetName());
         });
     return section_iter != segment->GetChildren().end();
   }();
@@ -826,7 +959,7 @@ std::optional<uint32_t> SwiftLanguageRuntime::AddObjectFileToReflectionContext(
     for (auto section : segment->GetChildren()) {
       // Iterate over the sections until we find the reflection section we
       // need.
-      if (section->GetName().AsCString(nullptr) == section_name) {
+      if (section->GetName() == section_name) {
         DataExtractor extractor;
         auto size = section->GetSectionData(extractor);
         auto data = extractor.GetData();
@@ -897,7 +1030,7 @@ bool SwiftLanguageRuntime::AddModuleToReflectionContext(
     if (obj_file->GetType() != ObjectFile::eTypeJIT)
       LLDB_LOG(GetLog(LLDBLog::Types),
                "{0}: failed to get start address for \"{1}\".", __FUNCTION__,
-               module_sp->GetObjectName()
+               !module_sp->GetObjectName().empty()
                    ? module_sp->GetObjectName()
                    : obj_file->GetFileSpec().GetFilename());
     return false;
@@ -905,7 +1038,7 @@ bool SwiftLanguageRuntime::AddModuleToReflectionContext(
   bool found = HasReflectionInfo(obj_file);
   LLDB_LOG_VERBOSE(GetLog(LLDBLog::Types), "{0} reflection metadata in \"{1}\"",
                    found ? "Adding" : "No",
-                   module_sp->GetObjectName()
+                   !module_sp->GetObjectName().empty()
                        ? module_sp->GetObjectName()
                        : obj_file->GetFileSpec().GetFilename());
   if (!found)
@@ -915,13 +1048,7 @@ bool SwiftLanguageRuntime::AddModuleToReflectionContext(
       GetMemoryReader()->readMetadataFromFileCacheEnabled();
 
   std::optional<uint32_t> info_id;
-  if (obj_file->GetPluginName() == "elf") {
-    info_id = m_reflection_ctx->ReadELF(
-        swift::remote::RemoteAddress(
-            load_ptr, swift::remote::RemoteAddress::DefaultAddressSpace),
-        likely_module_names);
-  } else if (read_from_file_cache &&
-             obj_file->GetPluginName() == "mach-o") {
+  if (read_from_file_cache && obj_file->GetPluginName() == "mach-o") {
     info_id = AddObjectFileToReflectionContext(module_sp, likely_module_names);
     if (!info_id)
       info_id = m_reflection_ctx->AddImage(
@@ -952,9 +1079,10 @@ bool SwiftLanguageRuntime::AddModuleToReflectionContext(
 std::string
 SwiftLanguageRuntime::GetObjectDescriptionExpr_Result(ValueObject &object) {
   Log *log(GetLog(LLDBLog::DataFormatters | LLDBLog::Expressions));
-  std::string expr_string
-      = llvm::formatv("Swift._DebuggerSupport.stringForPrintObject({0})",
-                      object.GetName().GetCString()).str();
+  std::string expr_string =
+      llvm::formatv("Swift._DebuggerSupport.stringForPrintObject({0})",
+                    object.GetName())
+          .str();
   if (log)
     log->Printf("[GetObjectDescriptionExpr_Result] expression: %s",
                 expr_string.c_str());
@@ -1037,10 +1165,11 @@ std::string SwiftLanguageRuntime::GetObjectDescriptionExpr_Copy(
     return {};
   }
 
-  std::string expr_string
-      = llvm::formatv("Swift._DebuggerSupport.stringForPrintObject(Swift."
-                      "UnsafePointer<{0}>(bitPattern: {1:x})!.pointee)",
-                      static_type.GetTypeName().GetCString(), copy_location).str();
+  std::string expr_string =
+      llvm::formatv("Swift._DebuggerSupport.stringForPrintObject(Swift."
+                    "UnsafePointer<{0}>(bitPattern: {1:x})!.pointee)",
+                    static_type.GetTypeName(), copy_location)
+          .str();
   if (log)
     log->Printf("[GetObjectDescriptionExpr_Copy] expression: %s",
                 expr_string.c_str());
@@ -1126,9 +1255,9 @@ llvm::Error SwiftLanguageRuntime::RunObjectDescriptionExpr(
   return DumpString(*result_or_err, strm);
 }
 
-static bool IsSwiftResultVariable(ConstString name) {
-  if (name) {
-    llvm::StringRef name_sr(name.GetStringRef());
+static bool IsSwiftResultVariable(llvm::StringRef name) {
+  if (!name.empty()) {
+    llvm::StringRef name_sr(name);
     if (name_sr.size() > 2 &&
         (name_sr.starts_with("$R") || name_sr.starts_with("$E")) &&
         ::isdigit(name_sr[2]))
@@ -1143,7 +1272,7 @@ static bool IsSwiftReferenceType(ValueObject &object) {
     Flags type_flags(object_type.GetTypeInfo());
     if (type_flags.AllSet(eTypeIsClass | eTypeHasValue |
                           eTypeInstanceIsPointer))
-      return true;
+      return !TypeSystemSwift::IsForeignReferenceType(object_type);
   }
   return false;
 }
@@ -1177,12 +1306,17 @@ static bool IsPrivate(ValueObjectSP valobj_sp) {
 llvm::Error
 SwiftLanguageRuntime::PrintObjectViaPointer(Stream &strm, ValueObject &object,
                                             Process &process) const {
-  Flags flags(object.GetCompilerType().GetTypeInfo());
+  CompilerType type = object.GetCompilerType();
+  // A foreign reference is not an AnyObject, so the inferior loads it from
+  // the pointer like a value.
+  bool is_object = Flags(type.GetTypeInfo()).Test(eTypeInstanceIsPointer) &&
+                   !TypeSystemSwift::IsForeignReferenceType(type);
   addr_t addr = LLDB_INVALID_ADDRESS;
-  if (flags.Test(eTypeInstanceIsPointer)) {
-    // Objects are pointers.
+  if (is_object) {
+    // Objects are pointers. The inferior dereferences this pointer, so the
+    // metadata bits that authenticate a memory access have to be preserved.
     addr = object.GetValueAsUnsigned(LLDB_INVALID_ADDRESS);
-    addr = process.FixDataAddress(addr);
+    addr = process.FixAnyAddressPreservingAuthentication(addr);
   } else {
     // Get the address of non-object values (structs, enums).
     auto addr_and_type = object.GetAddressOf(false);
@@ -1270,7 +1404,7 @@ llvm::Error SwiftLanguageRuntime::GetObjectDescription(Stream &str,
   if (GetProcess().GetTarget().GetSwiftUseContextFreePrintObject()) {
     if (auto err = PrintObjectViaPointer(str, object, GetProcess())) {
       LLDB_LOG_ERROR(log, std::move(err),
-                     "stringForPrintObject(_:mangledTypeName) failed: {0}");
+                     "stringForPrintObject(_:mangledTypeName:) failed: {0}");
     } else {
       LLDB_LOG(log, "stringForPrintObject(_:mangledTypeName:) succeeded");
       return llvm::Error::success();
@@ -1492,7 +1626,8 @@ ValueObjectSP SwiftLanguageRuntime::CalculateErrorValueObjectFromValue(
       ast_context->GetErrorType(swift::Mangle::ManglingFlavor::Default);
   value.SetCompilerType(swift_error_proto_type);
 
-  error_valobj_sp = ValueObjectConstResult::Create(&GetProcess(), value, name);
+  error_valobj_sp =
+      ValueObjectConstResult::Create(&GetProcess(), value, name.GetString());
 
   if (error_valobj_sp && error_valobj_sp->GetError().Success()) {
     error_valobj_sp = error_valobj_sp->GetQualifiedRepresentationIfAvailable(
@@ -1512,7 +1647,7 @@ ValueObjectSP SwiftLanguageRuntime::CalculateErrorValueObjectFromValue(
     auto *persistent_state =
         target.GetPersistentExpressionStateForLanguage(eLanguageTypeSwift);
 
-    ConstString persistent_variable_name(
+    std::string persistent_variable_name(
         persistent_state->GetNextPersistentVariableName(/*is_error*/ true));
 
     lldb::ValueObjectSP const_valobj_sp;
@@ -1579,7 +1714,7 @@ SwiftLanguageRuntime::CalculateErrorValue(StackFrameSP frame_sp,
     return error_valobj_sp;
 
   error_valobj_sp = ValueObjectConstResult::Create(
-      exe_scope, swift_error_proto_type, variable_name, buffer,
+      exe_scope, swift_error_proto_type, variable_name.GetString(), buffer,
       endian::InlHostByteOrder(), exe_ctx.GetAddressByteSize());
   if (error_valobj_sp->GetError().Fail())
     return error_valobj_sp;
@@ -1669,6 +1804,46 @@ void SwiftLanguageRuntime::RegisterGlobalError(Target &target, ConstString name,
   }
 }
 
+lldb::BreakpointSP SwiftLanguageRuntime::CreateErrorBackstopBreakpoint() {
+  FileSpecList stdlib_module_list;
+  stdlib_module_list.Append(FileSpec(GetStandardLibraryName().GetStringRef()));
+  const LazyBool skip_prologue = eLazyBoolNo;
+  const bool is_internal = true;
+  const bool is_hardware = false;
+  const bool offset_is_insn_count = false;
+  return GetProcess().GetTarget().CreateBreakpoint(
+      &stdlib_module_list, /*containingSourceFiles=*/nullptr,
+      GetErrorBackstopName(), eFunctionNameTypeFull, eLanguageTypeUnknown,
+      /*offset=*/0, offset_is_insn_count, skip_prologue, is_internal,
+      is_hardware);
+}
+
+lldb::ValueObjectSP
+SwiftLanguageRuntime::GetErrorValueAtBackstop(StackFrame &frame) {
+  Target &target = GetProcess().GetTarget();
+  PersistentExpressionState *persistent_state =
+      target.GetPersistentExpressionStateForLanguage(eLanguageTypeSwift);
+  if (!persistent_state)
+    return {};
+
+  ConstString persistent_variable_name(
+      persistent_state->GetNextPersistentVariableName(/*is_error=*/true));
+  ValueObjectSP error_sp =
+      CalculateErrorValue(frame.shared_from_this(), persistent_variable_name);
+  if (!error_sp)
+    return {};
+
+  DataExtractor data;
+  Status data_error;
+  uint64_t data_size = error_sp->GetStaticValue()->GetData(data, data_error);
+  if (data_size == data.GetAddressByteSize()) {
+    lldb::offset_t offset = 0;
+    lldb::addr_t addr = data.GetAddress(&offset);
+    RegisterGlobalError(target, persistent_variable_name, addr);
+  }
+  return error_sp;
+}
+
 lldb::BreakpointPreconditionSP
 SwiftLanguageRuntime::GetBreakpointExceptionPrecondition(LanguageType language,
                                                          bool throw_bp) {
@@ -1696,7 +1871,7 @@ bool SwiftLanguageRuntime::SwiftExceptionPrecondition::EvaluatePrecondition(
     // This shouldn't fail, since at worst it will return me the object I just
     // successfully got.
     std::string full_error_name(
-        error_valobj_sp->GetCompilerType().GetTypeName().AsCString(nullptr));
+        error_valobj_sp->GetCompilerType().GetTypeName());
     size_t last_dot_pos = full_error_name.rfind('.');
     std::string type_name_base;
     if (last_dot_pos == std::string::npos)
@@ -1772,32 +1947,22 @@ public:
       const bool transparent_pointers = false;
       const bool omit_empty_base_classes = true;
       const bool ignore_array_bounds = false;
-      bool child_is_base_class = false;
-      bool child_is_deref_of_parent = false;
-      std::string child_name;
 
-      uint32_t child_byte_size;
-      uint32_t child_bitfield_bit_size;
-      uint32_t child_bitfield_bit_offset;
-      uint64_t language_flags;
-
-      auto type_or_err = parent_type.GetChildCompilerTypeAtIndex(
+      auto child_or_err = parent_type.GetChildAtIndex(
           exe_ctx, idx, transparent_pointers, omit_empty_base_classes,
-          ignore_array_bounds, child_name, child_byte_size, byte_offset,
-          child_bitfield_bit_size, child_bitfield_bit_offset,
-          child_is_base_class, child_is_deref_of_parent, valobj,
-          language_flags);
-      if (!type_or_err)
-        LLDB_LOG_ERROR(GetLog(LLDBLog::Types), type_or_err.takeError(),
+          ignore_array_bounds, valobj);
+      if (!child_or_err) {
+        LLDB_LOG_ERROR(GetLog(LLDBLog::Types), child_or_err.takeError(),
                        "could not find child #{1}: {0}", idx);
-      else
-        type = *type_or_err;
-
-      if (child_is_base_class)
-        type.Clear(); // invalidate - base classes are dealt with outside of the
-                      // projection
-      else
-        name.SetCStringWithLength(child_name.c_str(), child_name.size());
+        return;
+      }
+      const ChildTypeInfo &child = *child_or_err;
+      // Base classes are dealt with outside of the projection.
+      if (child.is_base_class)
+        return;
+      type = child.type;
+      name = ConstString(child.name);
+      byte_offset = child.byte_offset;
     }
 
     bool IsValid() { return !name.IsEmpty() && type.IsValid(); }
@@ -1851,8 +2016,7 @@ protected:
             return base_object_sp;
           base_object_sp = m_backend.GetSyntheticBase(
               0, base_type, true,
-              Mangled(base_type_name)
-                  .GetDemangledName());
+              Mangled(base_type_name).GetDemangledName().GetString());
           return base_object_sp;
         } else
           return nullptr;
@@ -1860,20 +2024,22 @@ protected:
       idx -= m_num_bases;
       if (idx < m_projection->field_projections.size()) {
         auto &projection(m_projection->field_projections.at(idx));
-        return m_backend.GetSyntheticChildAtOffset(
-            projection.byte_offset, projection.type, true, projection.name);
+        return m_backend.GetSyntheticChildAtOffset(projection.byte_offset,
+                                                   projection.type, true,
+                                                   projection.name.GetString());
       }
       return nullptr;
     }
 
-    llvm::Expected<size_t> GetIndexOfChildWithName(ConstString name) override {
+    llvm::Expected<size_t>
+    GetIndexOfChildWithName(llvm::StringRef name) override {
       for (size_t idx = 0; idx < m_projection->field_projections.size();
            idx++) {
-        if (m_projection->field_projections.at(idx).name == name)
+        if (m_projection->field_projections.at(idx).name.GetStringRef() == name)
           return idx;
       }
       return llvm::createStringError("Type has no child named '%s'",
-                                     name.AsCString(""));
+                                     name.str().c_str());
     }
 
     lldb::ChildCacheState Update() override {
@@ -1882,8 +2048,8 @@ protected:
 
     bool MightHaveChildren() override { return true; }
 
-    ConstString GetSyntheticTypeName() override {
-      return m_projection->type_name;
+    std::string GetSyntheticTypeName() override {
+      return m_projection->type_name.GetStringRef().str();
     }
 
   private:
@@ -1901,7 +2067,7 @@ public:
 
 lldb::SyntheticChildrenSP
 SwiftLanguageRuntime::GetBridgedSyntheticChildProvider(ValueObject &valobj) {
-  ConstString type_name = valobj.GetCompilerType().GetTypeName();
+  ConstString type_name(valobj.GetCompilerType().GetTypeName());
 
   if (!type_name.IsEmpty()) {
     auto iter = m_bridged_synthetics_map.find(type_name.AsCString(nullptr)),
@@ -1935,7 +2101,8 @@ SwiftLanguageRuntime::GetBridgedSyntheticChildProvider(ValueObject &valobj) {
       }
 
       if (any_projected) {
-        type_projection->type_name = swift_type.GetDisplayTypeName();
+        type_projection->type_name =
+            ConstString(swift_type.GetDisplayTypeName());
         SyntheticChildrenSP synth_sp =
             SyntheticChildrenSP(new ProjectionSyntheticChildren(
                 SyntheticChildren::Flags(), std::move(type_projection)));
@@ -2137,8 +2304,14 @@ void SwiftLanguageRuntime::DidFinishExecutingUserExpression(
 }
 
 std::optional<Value> SwiftLanguageRuntime::GetErrorReturnLocationAfterReturn(
-    lldb::StackFrameSP frame_sp) {
+    lldb::StackFrameSP frame_sp, Function *returned_from) {
   std::optional<Value> error_val;
+
+  // An async function passes its error to the continuation in swiftself.
+  bool is_async =
+      returned_from &&
+      IsAnySwiftAsyncFunctionSymbol(
+          returned_from->GetMangled().GetMangledName().GetStringRef());
 
   llvm::StringRef error_reg_name;
   ArchSpec arch_spec(GetTargetRef().GetArchitecture());
@@ -2147,10 +2320,10 @@ std::optional<Value> SwiftLanguageRuntime::GetErrorReturnLocationAfterReturn(
     error_reg_name = "r6";
     break;
   case llvm::Triple::ArchType::aarch64:
-    error_reg_name = "x21";
+    error_reg_name = is_async ? "x20" : "x21";
     break;
   case llvm::Triple::ArchType::x86_64:
-    error_reg_name = "r12";
+    error_reg_name = is_async ? "r13" : "r12";
     break;
   default:
     break;
@@ -2412,7 +2585,8 @@ protected:
     result_valobj_sp = result_valobj_sp->GetQualifiedRepresentationIfAvailable(
         lldb::eDynamicCanRunTarget, true);
     CompilerType result_type(result_valobj_sp->GetCompilerType());
-    if (!(result_type.GetTypeInfo() & lldb::eTypeInstanceIsPointer)) {
+    if (!(result_type.GetTypeInfo() & lldb::eTypeInstanceIsPointer) ||
+        TypeSystemSwift::IsForeignReferenceType(result_type)) {
       result.AppendError("refcount only available for class types");
       result.SetStatus(lldb::eReturnStatusFailed);
       return;
@@ -2438,23 +2612,81 @@ protected:
   }
 };
 
+class CommandObjectSwift_Healthcheck : public CommandObjectParsed {
+public:
+  CommandObjectSwift_Healthcheck(CommandInterpreter &interpreter)
+      : CommandObjectParsed(
+            interpreter, "language swift healthcheck",
+            "Provides logging related to the Swift expression evaluator, "
+            "including Swift compiler diagnostics. This makes it easier to "
+            "identify project misconfigurations that result in module import "
+            "failures in the debugger. The command is meant to be run after a "
+            "expression evaluator failure has occurred.",
+            "language swift healthcheck") {}
+
+  ~CommandObjectSwift_Healthcheck() {}
+
+protected:
+  void DoExecute(Args &command, CommandReturnObject &result) override {
+    std::error_code err;
+    llvm::SmallString<128> temp_path;
+    int temp_fd = -1;
+    if (FileSpec temp_file_spec = HostInfo::GetProcessTempDir()) {
+      temp_file_spec.AppendPathComponent("lldb-healthcheck-%%%%%%.log");
+      err = llvm::sys::fs::createUniqueFile(temp_file_spec.GetPath(), temp_fd,
+                                            temp_path);
+    } else {
+      err = llvm::sys::fs::createTemporaryFile("lldb-healthcheck", "log",
+                                               temp_fd, temp_path);
+    }
+
+    if (temp_fd == -1) {
+      result.AppendErrorWithFormat("could not write to temp file %s",
+                                   err.message().c_str());
+      return;
+    }
+
+    llvm::raw_fd_ostream temp_stream(temp_fd, true, true);
+    DumpSwiftHealthLog(temp_stream);
+
+    result.AppendMessageWithFormatv("Health check written to {0}\n", temp_path);
+    result.SetStatus(lldb::eReturnStatusSuccessFinishResult);
+
+#if defined(__APPLE__)
+    // When in an interactive graphical session and not, for example,
+    // running LLDB running over ssh, open the log file straight away in
+    // the user's configured editor or the default Console.app otherwise.
+    if (llvm::StringRef(getprogname()).starts_with("lldb") &&
+        Host::IsInteractiveGraphicSession())
+      llvm::consumeError(
+          Host::OpenFileInExternalEditor("", FileSpec(temp_path), 0));
+#endif
+  }
+};
+
 namespace {
 using TaskInfo = ReflectionContextInterface::AsyncTaskInfo;
+
+/// Returns the Thread that is currently running a task, if any.
+static ThreadSP FindThreadRunningTask(Process &process,
+                                      const TaskInfo &task_info) {
+  if (!task_info.isRunning)
+    return {};
+
+  // See OperatingSystemSwiftTasks for how these are created.
+  constexpr uint64_t TASK_MASK = 0x0000000f00000000ULL;
+  uint64_t tid = task_info.id | TASK_MASK;
+  return process.GetThreadList().FindThreadByID(tid, /*can_update=*/false);
+}
 
 /// Finds the Thread that is currently running a task, otherwise creates a
 /// ThreadTask for it.
 static ThreadSP FindThreadForTask(ExecutionContext &exe_ctx,
                                   const TaskInfo &task_info) {
   // For running tasks, TaskInfo won't have frame information, but LLDB should.
-  if (task_info.isRunning) {
-    // See OperatingSystemSwiftTasks for how these are created.
-    constexpr uint64_t TASK_MASK = 0x0000000f00000000ULL;
-    uint64_t tid = task_info.id | TASK_MASK;
-
-    auto &thread_list = exe_ctx.GetProcessRef().GetThreadList();
-    if (ThreadSP thread = thread_list.FindThreadByID(tid, /*can_update=*/false))
-      return thread;
-  }
+  if (ThreadSP thread =
+          FindThreadRunningTask(exe_ctx.GetProcessRef(), task_info))
+    return thread;
 
   // There should always be frame information for Tasks that are not running. If
   // not, fallback to runJob.
@@ -2503,25 +2735,103 @@ static void PrintFramesForTask(ExecutionContext &exe_ctx,
   }
 }
 
-/// A helper class to find Tasks in the swift program. It implements the
-/// algorithm described in g_task_list_tree_common_text.
+static std::optional<std::vector<lldb::addr_t>>
+FindTaskAddrsFromRegistry(ReflectionContextInterface &reflection_ctx,
+                          Process &process) {
+  auto &reader = reflection_ctx.GetReader();
+  auto registry_addr =
+      reader.getSymbolAddress("_swift_concurrency_task_registry");
+  if (!registry_addr)
+    return std::nullopt;
+
+  auto enabled_addr =
+      reader.getSymbolAddress("_swift_concurrency_task_registry_enabled");
+  if (enabled_addr) {
+    uint8_t val = 0;
+    if (!reader.readInteger(enabled_addr, 1, &val) || val == 0)
+      return std::nullopt;
+  }
+
+  auto shard_size_addr =
+      reader.getSymbolAddress("_swift_concurrency_task_registry_shard_size");
+  if (!shard_size_addr)
+    return std::nullopt;
+
+  uint8_t pointer_size = process.GetAddressByteSize();
+  uint64_t shard_size = 0;
+  if (!reader.readInteger(shard_size_addr, pointer_size, &shard_size))
+    return std::nullopt;
+
+  std::vector<lldb::addr_t> task_addrs;
+  const uint32_t task_registry_shard_count = 64;
+  for (uint32_t i = 0; i < task_registry_shard_count; ++i) {
+    auto shard_addr = swift::remote::RemoteAddress(
+        registry_addr.getRawAddress() + (i * shard_size),
+        registry_addr.getAddressSpace());
+
+    uint64_t task_addr = 0;
+    if (!reader.readInteger(shard_addr, pointer_size, &task_addr))
+      continue;
+
+    int32_t nodes = 0;
+    int32_t max_registry_nodes = 10000;
+    while (task_addr && nodes++ < max_registry_nodes) {
+      task_addrs.push_back(task_addr);
+
+      auto task_info_expected = reflection_ctx.asyncTaskInfo(task_addr, 0, 0);
+      if (!task_info_expected) {
+        llvm::consumeError(task_info_expected.takeError());
+        break;
+      }
+
+      task_addr = task_info_expected->registryNext;
+    }
+  }
+  return task_addrs;
+}
+
+static std::vector<lldb::addr_t> FindTaskAddrsFromThreadList(Process &process) {
+  std::vector<lldb::addr_t> task_addrs;
+  auto task_finder = GetTaskFinder(process);
+  for (const ThreadSP &thread : process.GetThreadList().Threads()) {
+    if (!thread)
+      continue;
+    if (std::optional<lldb::addr_t> maybe_task_addr =
+            task_finder->GetTaskAddrForThread(*thread))
+      task_addrs.push_back(*maybe_task_addr);
+  }
+  return task_addrs;
+}
+
+namespace {
+enum class TaskFindingMethod { Threads, TaskRegistry, None };
+} // namespace
+static std::pair<TaskFindingMethod, std::vector<lldb::addr_t>>
+FindTaskAddrs(ReflectionContextInterface &reflection_ctx, Process &process) {
+  if (std::optional<std::vector<lldb::addr_t>> addrs_from_registry =
+          FindTaskAddrsFromRegistry(reflection_ctx, process))
+    return {TaskFindingMethod::TaskRegistry, std::move(*addrs_from_registry)};
+  return {TaskFindingMethod::Threads, FindTaskAddrsFromThreadList(process)};
+}
+
+/// Helper class to find Tasks in the swift program, either by inspecting the
+/// task registry in the concurrency runtime, or by exploring edges in the Task
+/// graph.
 class TaskExplorer {
 public:
   TaskExplorer(ReflectionContextInterface &reflection_ctx, Process &process)
-      : m_reflection_ctx(reflection_ctx) {
-    auto task_finder = GetTaskFinder(process);
+      : m_reflection_ctx(reflection_ctx), m_process(process) {
 
-    for (const ThreadSP &thread : process.GetThreadList().Threads()) {
-      if (!thread)
-        continue;
-      std::optional<lldb::addr_t> maybe_task_addr =
-          task_finder->GetTaskAddrForThread(*thread);
-      if (!maybe_task_addr)
-        continue;
+    auto [method, task_addrs] = FindTaskAddrs(reflection_ctx, process);
+    m_method = method;
+
+    for (lldb::addr_t task_addr : task_addrs) {
       int32_t max_nodes = 1000;
-      ExploreTask(*maybe_task_addr, max_nodes);
+      ExploreTask(task_addr, max_nodes);
     }
   }
+
+  TaskFindingMethod MethodUsed() const { return m_method; }
 
   /// Returns a range containing all root Tasks discovered.
   auto GetRootTasks() const {
@@ -2547,6 +2857,7 @@ public:
 
   /// Returns the TaskInfo for the task in `task_addr`, if it exists.
   const std::optional<TaskInfo> &FindTask(addr_t task_addr) {
+    task_addr = m_process.FixDataAddress(task_addr);
     int32_t max_nodes = 1000;
     ExploreTask(task_addr, max_nodes);
     auto it = m_known_tasks.find(task_addr);
@@ -2556,21 +2867,27 @@ public:
 
   /// Returns the TaskInfo of the task that `task_addr` is waiting on, if any.
   const TaskInfo *GetDependency(addr_t task_addr) const {
+    task_addr = m_process.FixDataAddress(task_addr);
     auto it = m_blocked_by.find(task_addr);
     return it != m_blocked_by.end() ? it->second : nullptr;
   }
 
 private:
   ReflectionContextInterface &m_reflection_ctx;
+  Process &m_process;
+
   std::map<addr_t, std::optional<TaskInfo>> m_known_tasks;
   /// Maps a task address to the TaskInfo it is waiting on. The pointers are
   /// into m_known_tasks values, which is safe because std::map guarantees
   /// pointer stability on insertion.
   llvm::DenseMap<addr_t, TaskInfo *> m_blocked_by;
 
+  TaskFindingMethod m_method = TaskFindingMethod::None;
+
   // Finds all Tasks reachable from the Task represented by `task_addr`.
   // This follows child pointers, parent pointers, "waited by" pointers.
   void ExploreTask(addr_t task_addr, int32_t &max_nodes) {
+    task_addr = m_process.FixDataAddress(task_addr);
     if (m_known_tasks.count(task_addr))
       return;
     if (--max_nodes <= 0) {
@@ -2597,7 +2914,8 @@ private:
     if (it->second->parentTask != 0)
       ExploreTask(it->second->parentTask, max_nodes);
     for (addr_t waited_by_task_addr : it->second->waitingTasks) {
-      m_blocked_by.try_emplace(waited_by_task_addr, &*it->second);
+      m_blocked_by.try_emplace(m_process.FixDataAddress(waited_by_task_addr),
+                               &*it->second);
       ExploreTask(waited_by_task_addr, max_nodes);
     }
   }
@@ -2715,8 +3033,8 @@ static void PrintTaskTree(const TaskInfo &task_info, Stream &stream,
 }
 } // namespace
 
-/// Construct a `ThreadTask` instance for a live (yet to be completed) Task
-/// variable contained in the first argument.
+/// Returns the thread running the live (yet to be completed) Task in the first
+/// argument, or a `ThreadTask` for it if it is not running.
 static llvm::Expected<ThreadSP>
 ThreadForLiveTaskArgument(Args &command, ExecutionContext &exe_ctx) {
   if (!exe_ctx.GetFramePtr())
@@ -2765,6 +3083,11 @@ ThreadForLiveTaskArgument(Args &command, ExecutionContext &exe_ctx) {
         return task_info.takeError();
       if (task_info->isComplete)
         return llvm::createStringError("task has completed");
+
+      // The resume fields of a running task are stale.
+      if (ThreadSP thread =
+              FindThreadRunningTask(exe_ctx.GetProcessRef(), *task_info))
+        return thread;
 
       return std::make_shared<ThreadTask>(task_info->id,
                                           task_info->resumeAsyncContext,
@@ -2839,40 +3162,20 @@ private:
     }
 
     auto &thread_list = m_exe_ctx.GetProcessRef().GetThreadList();
-    thread_list.AddThread(thread_task.get());
-    thread_list.SetSelectedThreadByID(thread_task.get()->GetID());
+    lldb::tid_t tid = thread_task.get()->GetID();
+    if (!thread_list.FindThreadByID(tid, /*can_update=*/false))
+      thread_list.AddThread(thread_task.get());
+    thread_list.SetSelectedThreadByID(tid);
 
     result.SetStatus(lldb::eReturnStatusSuccessFinishResult);
   }
 };
 
-static const char g_task_list_tree_common_text[] = R"(
-1. Running on a thread.
-2. A parent or a child of a task from 1,
-3. Waiting on a tasks from 1 or 2.
-
-This process is repeated recursively until no new Tasks are found.
-
-This command fails to discover some tasks created through unstructured concurrency.
-Specifically, consider some such Task T that does not have a parent Task. Task T will not
-be discovered if all of the below are true:
-
-* T is not running on a thread.
-* No descendant of T is running on a thread.
-* Neither T nor a descendant of T is waiting on a Task discovered in steps 1, 2 and 3.
-
-As a corollary, no descendant of T will be discovered either.
-)";
-
 class CommandObjectLanguageSwiftTaskList final : public CommandObjectParsed {
 public:
   CommandObjectLanguageSwiftTaskList(CommandInterpreter &interpreter)
-      : CommandObjectParsed(interpreter, "list",
-                            "List all discovered Swift Tasks.",
-                            "language swift task list") {
-    SetHelpLong("Lists all Swift Tasks that are either: " +
-                std::string(g_task_list_tree_common_text));
-  }
+      : CommandObjectParsed(interpreter, "list", "Lists all Swift Tasks.",
+                            "language swift task list") {}
 
 private:
   void DoExecute(Args &command, CommandReturnObject &result) override {
@@ -2901,6 +3204,10 @@ private:
                [](const auto &t1, const auto &t2) { return t1.id < t2.id; });
 
     Stream &strm = result.GetOutputStream();
+    if (task_explorer.MethodUsed() == TaskFindingMethod::Threads)
+      result.AppendWarning("Task registry was not found in the concurrency "
+                           "runtime. Task list may be incomplete");
+
     for (const TaskInfo &task_info : all_tasks) {
       if (task_info.isComplete)
         continue;
@@ -2945,11 +3252,7 @@ public:
       : CommandObjectParsed(interpreter, "tree",
                             "Prints the Parent-Child task trees of Tasks.",
                             "language swift task tree [--max-frames <count>]"),
-        m_options() {
-    SetHelpLong("Prints all Parent-Child task trees (possibly a forest) of "
-                "Swift Tasks that are either: " +
-                std::string(g_task_list_tree_common_text));
-  }
+        m_options() {}
 
   Options *GetOptions() override { return &m_options; }
 
@@ -2973,6 +3276,9 @@ private:
     }
 
     TaskExplorer task_explorer(**reflection_ctx, m_exe_ctx.GetProcessRef());
+    if (task_explorer.MethodUsed() == TaskFindingMethod::Threads)
+      result.AppendWarning("Task registry was not found in the concurrency "
+                           "runtime. Task list may be incomplete");
 
     // Make a copy of the TaskInfos so that the range may be sorted by Task id.
     llvm::SmallVector<TaskInfo> root_tasks(task_explorer.GetRootTasks());
@@ -3032,6 +3338,20 @@ private:
   CommandOptions m_options;
 };
 
+/// Deduce the mangling flavor from the code the frame is stopped in.
+static swift::Mangle::ManglingFlavor
+GetManglingFlavorForFrame(StackFrame *frame) {
+  if (!frame)
+    return swift::Mangle::ManglingFlavor::Default;
+  // Deliberately not resolving eSymbolContextBlock: for an inlined block
+  // GetFunctionName() returns the demangled inline info name, which carries no
+  // flavor prefix.
+  ConstString name =
+      frame->GetSymbolContext(eSymbolContextFunction | eSymbolContextSymbol)
+          .GetFunctionName(Mangled::ePreferMangled);
+  return SwiftLanguageRuntime::GetManglingFlavor(name.GetStringRef());
+}
+
 class CommandObjectLanguageSwiftTaskInfo final : public CommandObjectParsed {
 public:
   CommandObjectLanguageSwiftTaskInfo(CommandInterpreter &interpreter)
@@ -3071,6 +3391,10 @@ private:
         result.AppendError("could not find the task address");
         return;
       }
+      if (*maybe_task_addr == 0) {
+        result.AppendError("no task is running on the current thread");
+        return;
+      }
 
       task_addr = *maybe_task_addr;
     }
@@ -3089,12 +3413,10 @@ private:
       return;
     }
 
-    // TypeMangling for "Swift.UnsafeCurrentTask"
-    // TODO: figure out if this need to be updated to support embedded swift.
-    CompilerType task_type =
-        ts->GetTypeFromMangledTypename(ConstString("$sSctD"));
+    CompilerType task_type = ts->GetUnsafeCurrentTaskType(
+        GetManglingFlavorForFrame(m_exe_ctx.GetFramePtr()));
     auto task_sp = ValueObject::CreateValueObjectFromAddress(
-        task_name, task_addr, m_exe_ctx, task_type, false);
+        task_name.str(), task_addr, m_exe_ctx, task_type, false);
     if (auto synthetic_sp = task_sp->GetSyntheticValue())
       task_sp = synthetic_sp;
 
@@ -3144,6 +3466,9 @@ public:
                                    interpreter)));
     LoadSubCommand("refcount", CommandObjectSP(new CommandObjectSwift_RefCount(
                                    interpreter)));
+    LoadSubCommand(
+        "healthcheck",
+        CommandObjectSP(new CommandObjectSwift_Healthcheck(interpreter)));
     LoadSubCommand("task", CommandObjectSP(new CommandObjectLanguageSwiftTask(
                                interpreter)));
   }
@@ -3217,14 +3542,15 @@ static llvm::Expected<addr_t> ReadRegisterAsAddress(RegisterContext &regctx,
 /// offset`.
 static llvm::Expected<addr_t> ReadPtrFromAddr(Process &process, addr_t addr,
                                               int offset = 0) {
-  Status error;
-  addr_t ptr = process.ReadPointerFromMemory(addr + offset, error);
-  if (ptr != LLDB_INVALID_ADDRESS)
-    return ptr;
+  llvm::Expected<addr_t> ptr = process.ReadPointerFromMemory(addr + offset);
+  if (ptr && *ptr != LLDB_INVALID_ADDRESS)
+    return *ptr;
+  std::string reason =
+      ptr ? "read an invalid address" : llvm::toString(ptr.takeError());
   return llvm::createStringError("SwiftLanguageRuntime: Failed to read ptr "
                                  "from memory address 0x%8.8" PRIx64
                                  " Error was %s",
-                                 addr + offset, error.AsCString());
+                                 addr + offset, reason.c_str());
 }
 
 /// Computes the Canonical Frame Address (CFA) by converting the abstract
@@ -3417,11 +3743,7 @@ static llvm::Expected<addr_t> ReadAsyncContextRegisterFromUnwind(
 
   addr_t async_reg_addr = process.FixDataAddress(
       *cfa + frame_setup->fp_cfa_offset - process.GetAddressByteSize());
-  Status error;
-  addr_t async_reg = process.ReadPointerFromMemory(async_reg_addr, error);
-  if (error.Fail())
-    return error.ToError();
-  return async_reg;
+  return process.ReadPointerFromMemory(async_reg_addr);
 }
 
 static llvm::Expected<bool>
@@ -3438,7 +3760,8 @@ DoesContinuationPointToSameFunction(addr_t async_reg, SymbolContext &sc,
   if (sc.function) {
     AddressRange unused_range;
     return sc.function->GetRangeContainingLoadAddress(
-        continuation_addr.GetOffset(), process.GetTarget(), unused_range);
+        continuation_addr.GetLoadAddress(&process.GetTarget()),
+        process.GetTarget(), unused_range);
   }
   assert(sc.symbol);
   return sc.symbol->ContainsFileAddress(continuation_addr.GetFileAddress());
@@ -3516,10 +3839,18 @@ SwiftLanguageRuntime::GetRuntimeUnwindPlan(ProcessSP process_sp,
   Address pc;
   pc.SetLoadAddress(regctx->GetPC(), &target);
   SymbolContext sc;
-  if (pc.IsValid())
-    if (!pc.CalculateSymbolContext(&sc, eSymbolContextFunction |
-                                            eSymbolContextSymbol))
-      return UnwindPlanSP();
+  behaves_like_zeroth_frame = regctx->GetConcreteFrameIndex() == 0;
+
+  {
+    Address pc_for_lookup = pc;
+    // If a PC is a return address, it may point to a different function.
+    if (!behaves_like_zeroth_frame)
+      pc_for_lookup.Slide(-1);
+    if (pc_for_lookup.IsValid())
+      if (!pc_for_lookup.CalculateSymbolContext(&sc, eSymbolContextFunction |
+                                                         eSymbolContextSymbol))
+        return UnwindPlanSP();
+  }
 
   Address func_start_addr;
   ConstString mangled_name;
@@ -3559,7 +3890,7 @@ SwiftLanguageRuntime::GetRuntimeUnwindPlan(ProcessSP process_sp,
     return log_expected(async_ctx.takeError());
 
   UnwindPlan::Row row;
-  const int32_t ptr_size = 8;
+  const int32_t ptr_size = process_sp->GetAddressByteSize();
   row.SetOffset(0);
 
   // The CFA of a funclet is its own async context.
@@ -3590,11 +3921,102 @@ SwiftLanguageRuntime::GetRuntimeUnwindPlan(ProcessSP process_sp,
   return plan;
 }
 
+/// Given two async contexts, source and maybe_parent, chase continuation
+/// pointers to check if maybe_parent can be reached from source. The search
+/// stops when it hits the end of the chain (parent_ctx == 0) or a safety limit
+/// in case of an invalid continuation chain.
+static llvm::Expected<bool> IsReachableParent(lldb::addr_t source,
+                                              lldb::addr_t maybe_parent,
+                                              Process &process) {
+  maybe_parent = process.FixDataAddress(maybe_parent);
+  auto max_num_frames = 512;
+  for (lldb::addr_t parent_ctx = source; parent_ctx && max_num_frames;
+       max_num_frames--) {
+    lldb::addr_t old_parent_ctx = parent_ctx;
+    // The continuation's context is the first field of an async context.
+    llvm::Expected<lldb::addr_t> parent_ctx_or_err =
+        process.ReadPointerFromMemory(old_parent_ctx);
+    if (!parent_ctx_or_err)
+      return llvm::createStringError(llvm::formatv(
+          "Failed to read parent async context of: {0:x}. Error: {1}",
+          old_parent_ctx, llvm::toString(parent_ctx_or_err.takeError())));
+    parent_ctx = *parent_ctx_or_err;
+    if (process.FixDataAddress(parent_ctx) == maybe_parent)
+      return true;
+  }
+  if (max_num_frames == 0)
+    return llvm::createStringError(
+        llvm::formatv("Failed to read continuation chain from {0:x} to "
+                      "possible parent {1:x}. Reached limit of frames.",
+                      source, maybe_parent));
+  return false;
+}
+
+static bool IsCFAAsyncContext(const StackID &stack_id, Process &process) {
+  lldb::addr_t cfa = stack_id.GetCallFrameAddressWithoutMetadata();
+  // UnwindWasm gives engine frames CFAs outside of linear memory, and
+  // WebAssembly memory regions do not say which memory is stack.
+  if (process.GetTarget().GetArchitecture().GetTriple().isWasm())
+    return wasm::wasm_addr_t(cfa).GetType() == wasm::WasmAddressType::Memory;
+  // Async contexts live on the heap. Treat a CFA whose memory region is
+  // unknown as a stack address.
+  if (cfa == LLDB_INVALID_ADDRESS)
+    return false;
+  MemoryRegionInfo mem_info;
+  return process.GetMemoryRegionInfo(cfa, mem_info).Success() &&
+         mem_info.IsStackMemory() == eLazyBoolNo;
+}
+
+CFAComparison SwiftLanguageRuntime::CompareHeapCFAs(const StackID &lhs,
+                                                    const StackID &rhs,
+                                                    Process &process) {
+  const bool lhs_cfa_is_async_ctx = IsCFAAsyncContext(lhs, process);
+  const bool rhs_cfa_is_async_ctx = IsCFAAsyncContext(rhs, process);
+  if (!lhs_cfa_is_async_ctx && !rhs_cfa_is_async_ctx)
+    return CFAComparison::NoOpinion;
+
+  // If only one of the CFAs is an async context, the frames are at the
+  // boundary between an asynchronous and a synchronous function.
+  // Synchronous functions cannot call asynchronous functions, therefore the
+  // synchronous frame is always younger.
+  if (!lhs_cfa_is_async_ctx && rhs_cfa_is_async_ctx)
+    return CFAComparison::Younger;
+  if (lhs_cfa_is_async_ctx && !rhs_cfa_is_async_ctx)
+    return CFAComparison::Older;
+
+  const lldb::addr_t lhs_cfa = lhs.GetCallFrameAddressWithoutMetadata();
+  const lldb::addr_t rhs_cfa = rhs.GetCallFrameAddressWithoutMetadata();
+  // If the cfas are the same, fallback to the usual scope comparison.
+  if (lhs_cfa == rhs_cfa)
+    return CFAComparison::NoOpinion;
+
+  // Both CFAs are on the heap and they are distinct.
+  // LHS is younger if and only if its continuation async context is (directly
+  // or indirectly) RHS.
+  llvm::Expected<bool> lhs_younger =
+      IsReachableParent(lhs_cfa, rhs_cfa, process);
+  if (auto E = lhs_younger.takeError())
+    LLDB_LOG_ERROR(GetLog(LLDBLog::Unwind), std::move(E), "{0}");
+  else if (*lhs_younger)
+    return CFAComparison::Younger;
+  llvm::Expected<bool> lhs_older = IsReachableParent(rhs_cfa, lhs_cfa, process);
+  if (auto E = lhs_older.takeError())
+    LLDB_LOG_ERROR(GetLog(LLDBLog::Unwind), std::move(E), "{0}");
+  else if (*lhs_older)
+    return CFAComparison::Older;
+  return CFAComparison::NoOpinion;
+}
+
+CFAComparison SwiftLanguageRuntime::CompareCFAs(const StackID &lhs,
+                                                const StackID &rhs) {
+  return CompareHeapCFAs(lhs, rhs, GetProcess());
+}
+
 UnwindPlanSP SwiftLanguageRuntime::GetFollowAsyncContextUnwindPlan(
     ProcessSP process_sp, RegisterContext *regctx, ArchSpec &arch,
     bool &behaves_like_zeroth_frame) {
   UnwindPlan::Row row;
-  const int32_t ptr_size = 8;
+  const int32_t ptr_size = process_sp->GetAddressByteSize();
   row.SetOffset(0);
 
   std::optional<AsyncUnwindRegisterNumbers> regnums =
@@ -3631,6 +4053,59 @@ UnwindPlanSP SwiftLanguageRuntime::GetFollowAsyncContextUnwindPlan(
   return plan;
 }
 
+std::optional<Value>
+SwiftLanguageRuntime::EvaluateEntryValue(StackFrame &frame,
+                                         llvm::ArrayRef<uint8_t> entry_value,
+                                         llvm::ArrayRef<uint8_t> &following) {
+  Function *function = frame.GetSymbolContext(eSymbolContextFunction).function;
+  if (!function)
+    return std::nullopt;
+  llvm::StringRef mangled_name =
+      function->GetMangled().GetMangledName().GetStringRef();
+  if (!IsAnySwiftAsyncFunctionSymbol(mangled_name))
+    return std::nullopt;
+
+  const ArchSpec &arch = GetProcess().GetTarget().GetArchitecture();
+  std::optional<AsyncUnwindRegisterNumbers> regnums =
+      GetAsyncUnwindRegisterNumbers(arch.GetMachine());
+  if (!regnums || entry_value.size() != 1 ||
+      entry_value[0] != llvm::dwarf::DW_OP_reg0 + regnums->async_ctx_regnum)
+    return std::nullopt;
+
+  // On entry to a funclet, the async context register holds the async context
+  // of the function, which GetRuntimeUnwindPlan() makes the CFA of the frame.
+  // In a Q funclet, it holds the async context of the function that just
+  // returned, which points to the context of this one. Evaluate the
+  // DW_OP_deref along with the entry value, because the Q funclet frees the
+  // context the register points to.
+  if (IsSwiftAsyncAwaitResumePartialFunctionSymbol(mangled_name)) {
+    if (following.empty() || following.front() != llvm::dwarf::DW_OP_deref) {
+      LLDB_LOG(GetLog(LLDBLog::Expressions),
+               "missing DW_OP_deref after DW_OP_entry_value in Q funclet {0}",
+               mangled_name);
+      return std::nullopt;
+    }
+    following.consume_front();
+  }
+
+  ExecutionContext exe_ctx;
+  frame.CalculateExecutionContext(exe_ctx);
+  static const uint8_t cfa_opcode = llvm::dwarf::DW_OP_call_frame_cfa;
+  DataExtractor cfa_expr(&cfa_opcode, 1, arch.GetByteOrder(),
+                         arch.GetAddressByteSize());
+  llvm::Expected<Value> cfa = DWARFExpression::Evaluate(
+      &exe_ctx, frame.GetRegisterContext().get(),
+      function->CalculateSymbolContextModule(), cfa_expr,
+      /*dwarf_cu=*/nullptr, eRegisterKindDWARF,
+      /*initial_value_ptr=*/nullptr, /*object_address_ptr=*/nullptr);
+  if (!cfa) {
+    LLDB_LOG_ERROR(GetLog(LLDBLog::Expressions), cfa.takeError(),
+                   "could not evaluate the CFA of {1}: {0}", mangled_name);
+    return std::nullopt;
+  }
+  return *cfa;
+}
+
 std::optional<lldb::addr_t> SwiftLanguageRuntime::TrySkipVirtualParentProlog(
     lldb::addr_t async_reg_val, Process &process, unsigned num_indirections) {
   assert(num_indirections <= 2 &&
@@ -3656,9 +4131,13 @@ std::optional<lldb::addr_t> SwiftLanguageRuntime::TrySkipVirtualParentProlog(
   // Get the PC of the parent frame, i.e. the continuation pointer, which is
   // the second field of the CFA.
   addr_t pc_location = cfa + ptr_size;
-  addr_t pc_value = process.ReadPointerFromMemory(pc_location, error);
-  if (error.Fail())
+  llvm::Expected<addr_t> pc_value_or_err =
+      process.ReadPointerFromMemory(pc_location);
+  if (!pc_value_or_err) {
+    llvm::consumeError(pc_value_or_err.takeError());
     return {};
+  }
+  addr_t pc_value = *pc_value_or_err;
 
   llvm::Expected<uint64_t> maybe_prologue_size =
       FindPrologueSize(process, pc_value);
@@ -3791,9 +4270,8 @@ std::optional<addr_t> CachingTaskFinder::RetryRead(Thread &thread,
   if (!m_tid_to_task_addr_location.erase(tid))
     return std::nullopt;
 
-  LLDB_LOG(GetLog(LLDBLog::OS),
-           "PthreadReservedKeyTaskFinder: evicted task location "
-           "address due to invalid memory read");
+  LLDB_LOG(GetLog(LLDBLog::OS), "CachingTaskFinder: evicted task location "
+                                "address due to invalid memory read");
 
   // The cached address could not be loaded. "This should never happen", but
   // recompute the address and try again for completeness.
@@ -3887,21 +4365,28 @@ private:
   std::optional<lldb::addr_t> m_tls_file_addr;
 };
 
-// (anonymous namespace)::ActiveTask::Value in the Swift concurrency runtime.
-static constexpr llvm::StringLiteral g_cxx_thread_local_task_symbol =
-    "_ZN12_GLOBAL__N_110ActiveTask5ValueE";
+/// Returns the exported current-task variable in the Swift concurrency runtime.
+static llvm::Expected<Symbol>
+FindCurrentTaskSymbol(Module *concurrency_module) {
+  if (!concurrency_module)
+    return llvm::createStringError(
+        "FindCurrentTaskSymbol given a null concurrency_module");
+  constexpr llvm::StringLiteral symbol_name = "_swift_concurrency_currentTask";
+  const Symbol *symbol = concurrency_module->FindFirstSymbolWithNameAndType(
+      ConstString(symbol_name));
+  if (!symbol)
+    return llvm::createStringErrorV(
+        "TaskFinder: could not find current-task symbol {0}", symbol_name);
+  return *symbol;
+}
 
 CxxThreadLocalTaskFinder::CxxThreadLocalTaskFinder(ModuleSP concurrency_module)
     : m_concurrency_module(std::move(concurrency_module)) {
-  if (!m_concurrency_module)
-    return;
-
-  const Symbol *symbol = m_concurrency_module->FindFirstSymbolWithNameAndType(
-      ConstString(g_cxx_thread_local_task_symbol));
+  llvm::Expected<Symbol> symbol =
+      FindCurrentTaskSymbol(m_concurrency_module.get());
   if (!symbol) {
-    LLDB_LOG(GetLog(LLDBLog::OS),
-             "CxxThreadLocalTaskFinder: could not find current-task symbol {0}",
-             g_cxx_thread_local_task_symbol);
+    LLDB_LOG_ERROR(GetLog(LLDBLog::OS), symbol.takeError(),
+                   "CxxThreadLocalTaskFinder: {0}");
     return;
   }
 
@@ -3910,7 +4395,7 @@ CxxThreadLocalTaskFinder::CxxThreadLocalTaskFinder(ModuleSP concurrency_module)
   if (!section || !section->IsThreadSpecific()) {
     LLDB_LOG(GetLog(LLDBLog::OS),
              "CxxThreadLocalTaskFinder: symbol {0} is not thread-local",
-             g_cxx_thread_local_task_symbol);
+             symbol->GetName());
     return;
   }
 
@@ -3930,6 +4415,78 @@ CxxThreadLocalTaskFinder::ComputeTaskAddrLocation(Thread &real_thread) {
         "could not resolve thread-local storage for the current task");
   return location;
 }
+
+/// A TaskFinder for the case where there is a single, unchanging location for
+/// the currently executing task pointer.
+struct SingleLocationTaskFinder : CachingTaskFinder {
+  explicit SingleLocationTaskFinder(addr_t task_ptr_location)
+      : task_ptr_location(task_ptr_location) {
+    LLDB_LOG(GetLog(LLDBLog::OS),
+             "SingleLocationTaskFinder: task_loc_addr = {0:x}",
+             task_ptr_location);
+  }
+
+  llvm::SmallVector<std::optional<lldb::addr_t>>
+  GetTaskAddrForThread(llvm::ArrayRef<Thread *> threads) override {
+    // Multiple threads don't make sense in this storage kind.
+    if (threads.size() > 1)
+      return llvm::SmallVector<std::optional<addr_t>>(threads.size(),
+                                                      std::nullopt);
+    return CachingTaskFinder::GetTaskAddrForThread(threads);
+  }
+
+  llvm::Expected<lldb::addr_t> ComputeTaskAddrLocation(Thread &) override {
+    if (task_ptr_location == LLDB_INVALID_ADDRESS)
+      return llvm::createStringError(
+          "could not locate the current-task pointer");
+    return task_ptr_location;
+  }
+
+private:
+  addr_t task_ptr_location;
+};
+
+struct GlobalVarTaskFinder : SingleLocationTaskFinder {
+  GlobalVarTaskFinder(ModuleSP concurrency_module, Process &process)
+      : SingleLocationTaskFinder(
+            GetGlobalVarLoadAddr(concurrency_module, process)) {}
+
+private:
+  static addr_t GetGlobalVarLoadAddr(ModuleSP concurrency_module,
+                                     Process &process) {
+    llvm::Expected<Symbol> task_sym =
+        FindCurrentTaskSymbol(concurrency_module.get());
+    if (task_sym)
+      return task_sym->GetLoadAddress(&process.GetTarget());
+    LLDB_LOG_ERROR(GetLog(LLDBLog::OS), task_sym.takeError(),
+                   "GlobalVarTaskFinder: {0}");
+    return LLDB_INVALID_ADDRESS;
+  }
+};
+
+/// Returns the address of the slot of the global array holding the current
+/// task.
+static std::optional<addr_t> FindTaskTLSSlotAddr(Process &process) {
+  // See SWIFT_CONCURRENCY_CURRENT_TASK_STORAGE_KIND_GLOBAL_TLS_ARRAY in
+  // swift/Runtime/ConcurrencyDebug.h.
+  constexpr uint64_t concurrency_task_tls_key = 3;
+
+  if (std::optional<addr_t> addr = FindSymbolLoadAddress(
+          process.GetTarget(), "_swift_concurrency_debug_global_tls_array"))
+    return *addr + concurrency_task_tls_key * process.GetAddressByteSize();
+
+  LLDB_LOG(GetLog(LLDBLog::OS),
+           "GlobalTLSArrayTaskFinder: could not find TLS array symbol");
+  return {};
+}
+
+/// Finds tasks on runtimes whose platform library backs the whole of
+/// thread-local storage with one global array of slots.
+struct GlobalTLSArrayTaskFinder : SingleLocationTaskFinder {
+  GlobalTLSArrayTaskFinder(Process &process)
+      : SingleLocationTaskFinder(
+            FindTaskTLSSlotAddr(process).value_or(LLDB_INVALID_ADDRESS)) {}
+};
 
 /// Lightweight wrapper around TaskStatusRecord pointers, providing:
 ///   * traversal over the embedded linnked list of status records
@@ -3971,13 +4528,15 @@ struct TaskStatusRecord {
       return {};
 
     const offset_t taskNameByteOffset = TaskNamePointerOffset * addr_size;
-    addr_t name_addr =
-        process.ReadPointerFromMemory(addr + taskNameByteOffset, status);
-    if (!status.Success())
+    llvm::Expected<addr_t> name_addr =
+        process.ReadPointerFromMemory(addr + taskNameByteOffset);
+    if (!name_addr) {
+      status = Status::FromError(name_addr.takeError());
       return {};
+    }
 
     std::string name;
-    process.ReadCStringFromMemory(name_addr, name, status);
+    process.ReadCStringFromMemory(*name_addr, name, status);
     if (status.Success())
       return name;
 
@@ -3987,8 +4546,13 @@ struct TaskStatusRecord {
   addr_t getParent(Status &status) {
     const offset_t parentByteOffset = ParentPointerOffset * addr_size;
     addr_t parent = LLDB_INVALID_ADDRESS;
-    if (*this && status.Success())
-      parent = process.ReadPointerFromMemory(addr + parentByteOffset, status);
+    if (*this && status.Success()) {
+      if (llvm::Expected<addr_t> parent_or_err =
+              process.ReadPointerFromMemory(addr + parentByteOffset))
+        parent = *parent_or_err;
+      else
+        status = Status::FromError(parent_or_err.takeError());
+    }
     return parent;
   }
 };
@@ -4009,9 +4573,14 @@ struct Task {
     const offset_t activeTaskStatusRecordByteOffset =
         ActiveTaskStatusRecordPointerOffset * process.GetAddressByteSize();
     addr_t status_record = LLDB_INVALID_ADDRESS;
-    if (status.Success())
-      status_record = process.ReadPointerFromMemory(
-          addr + activeTaskStatusRecordByteOffset, status);
+    if (status.Success()) {
+      if (llvm::Expected<addr_t> status_record_or_err =
+              process.ReadPointerFromMemory(addr +
+                                            activeTaskStatusRecordByteOffset))
+        status_record = *status_record_or_err;
+      else
+        status = Status::FromError(status_record_or_err.takeError());
+    }
     return {process, status_record};
   }
 };
@@ -4035,10 +4604,14 @@ llvm::Expected<JobFlags> GetAsyncJobFlags(Process &process,
   return JobFlags{static_cast<uint32_t>(bits)};
 }
 
-lldb::offset_t GetChildFragmentOffset(Process &process, JobFlags flags) {
-  offset_t offset = AsyncTaskSize;
+llvm::Expected<lldb::offset_t> GetChildFragmentOffset(Process &process,
+                                                      JobFlags flags) {
+  llvm::Expected<offset_t> offset =
+      SwiftLanguageRuntime::FindAsyncTaskSize(process);
+  if (!offset)
+    return offset.takeError();
   if (flags.hasInitialTaskName())
-    offset += NameFragmentSize(process);
+    *offset += NameFragmentSize(process);
   return offset;
 }
 
@@ -4052,7 +4625,7 @@ llvm::Expected<lldb::offset_t> GetChildFragmentOffset(Process &process,
 
 /// Reads the task name out of the tail-allocated `AsyncTask::NameFragment` if
 /// available. Implementation for Concurrency Debug Version 2+
-llvm::Expected<std::optional<std::string>>
+static llvm::Expected<std::optional<std::string>>
 GetTaskNameFromFragment(Process &process, lldb::addr_t task_addr) {
   auto offset_or_err = SwiftLanguageRuntime::FindAsyncTaskNameOffset(process);
   if (!offset_or_err)
@@ -4099,7 +4672,7 @@ GetTaskNameFromFragment(Process &process, lldb::addr_t task_addr) {
 }
 
 /// Legacy implementation for Concurrency Debug Version 1.
-llvm::Expected<std::optional<std::string>>
+static llvm::Expected<std::optional<std::string>>
 GetTaskNameFromRecord(Process &process, lldb::addr_t task_addr) {
   Status status;
   Task task{process, task_addr};
@@ -4155,8 +4728,10 @@ llvm::Expected<uint64_t> FindPrologueSize(Process &process,
     return llvm::createStringError(llvm::formatv(
         "Failed to find a symbol context for address {0:x}", load_address));
 
-  uint64_t prologue_size = sc.symbol ? sc.symbol->GetPrologueByteSize()
-                                     : sc.function->GetPrologueByteSize();
+  // A symbol takes its prologue from its function, except on WebAssembly,
+  // where ObjectFileWasm sets it to the local declarations.
+  uint64_t prologue_size = sc.function ? sc.function->GetPrologueByteSize()
+                                       : sc.symbol->GetPrologueByteSize();
 
   if (prologue_size == 0)
     return llvm::createStringError(llvm::formatv(
@@ -4169,7 +4744,8 @@ llvm::Expected<uint64_t> FindPrologueSize(Process &process,
 using CurrentTaskStorageKind = SwiftLanguageRuntime::CurrentTaskStorageKind;
 
 std::unique_ptr<TaskFinder>
-GetTaskFinder(const SwiftLanguageRuntime::ConcurrencyInfo &info) {
+GetTaskFinder(Process &process,
+              const SwiftLanguageRuntime::ConcurrencyInfo &info) {
   if (!info.task_storage_kind)
     return std::make_unique<NoTaskFinder>();
   switch (*info.task_storage_kind) {
@@ -4177,8 +4753,12 @@ GetTaskFinder(const SwiftLanguageRuntime::ConcurrencyInfo &info) {
     return std::make_unique<PthreadReservedKeyTaskFinder>();
   case CurrentTaskStorageKind::cxx_thread_local:
     return std::make_unique<CxxThreadLocalTaskFinder>(info.concurrency_module);
-  case CurrentTaskStorageKind::pthread_allocated_key:
   case CurrentTaskStorageKind::global:
+    return std::make_unique<GlobalVarTaskFinder>(info.concurrency_module,
+                                                 process);
+  case CurrentTaskStorageKind::global_tls_array:
+    return std::make_unique<GlobalTLSArrayTaskFinder>(process);
+  case CurrentTaskStorageKind::pthread_allocated_key:
   case CurrentTaskStorageKind::last:
     break;
   }
@@ -4186,6 +4766,7 @@ GetTaskFinder(const SwiftLanguageRuntime::ConcurrencyInfo &info) {
 }
 
 std::unique_ptr<TaskFinder> GetTaskFinder(Process &process) {
-  return GetTaskFinder(SwiftLanguageRuntime::FindConcurrencyInfo(process));
+  return GetTaskFinder(process,
+                       SwiftLanguageRuntime::FindConcurrencyInfo(process));
 }
 } // namespace lldb_private

@@ -47,7 +47,10 @@ class TypePayloadSwift {
 public:
   enum class Options : uint32_t {
     FixedValueBuffer = 1,
-    IsMarkerProtocol = 1 << 1
+    IsMarkerProtocol = 1 << 1,
+    IsForeignReferenceType = 1 << 2,
+    IsClassConstrainedProtocol = 1 << 3,
+    IsCFType = 1 << 4
   };
   TypePayloadSwift() = default;
 
@@ -61,6 +64,8 @@ public:
 
   operator Type::Payload() { return m_flags.Get(); }
 
+  void SetOption(Options option) { m_flags.Set(llvm::to_underlying(option)); }
+
   /// \return whether this is a Swift fixed-size buffer. Resilient variables in
   /// fixed-size buffers may be indirect depending on the runtime size of the
   /// type. This is more a property of the value than of its type.
@@ -69,6 +74,20 @@ public:
   }
   bool IsMarkerProtocol() {
     return m_flags.Test(llvm::to_underlying(Options::IsMarkerProtocol));
+  }
+  /// \return whether this is a Clang-imported type with reference semantics.
+  bool IsForeignReferenceType() {
+    return m_flags.Test(llvm::to_underlying(Options::IsForeignReferenceType));
+  }
+  /// \return whether this is a protocol that only classes can conform to.
+  bool IsClassConstrainedProtocol() {
+    return m_flags.Test(
+        llvm::to_underlying(Options::IsClassConstrainedProtocol));
+  }
+  /// \return whether this is an imported Core Foundation type, which is a
+  /// class in Swift but a pointer to a struct in the Clang debug info.
+  bool IsCFType() {
+    return m_flags.Test(llvm::to_underlying(Options::IsCFType));
   }
 
 private:
@@ -168,13 +187,20 @@ public:
   virtual TypeSystemSwiftTypeRefSP GetTypeSystemSwiftTypeRef() = 0;
   virtual std::shared_ptr<const TypeSystemSwiftTypeRef>
   GetTypeSystemSwiftTypeRef() const = 0;
-  virtual void SetTriple(const SymbolContext &sc,
-                         const llvm::Triple triple) = 0;
-  virtual void ClearModuleDependentCaches() = 0;
+
   virtual lldb::TargetWP GetTargetWP() const = 0;
 
   virtual bool IsImportedType(lldb::opaque_compiler_type_t type,
                               CompilerType *original_type) = 0;
+  /// \return whether \p type is a Clang-imported type with reference
+  /// semantics. Such a type is mangled like a C struct.
+  static bool IsForeignReferenceType(CompilerType type);
+  virtual bool IsForeignReferenceType(lldb::opaque_compiler_type_t type) = 0;
+  /// \return whether \p type is an imported Core Foundation type. Swift
+  /// imports these as classes, but LLDB presents values of them like the
+  /// pointers their Clang types are.
+  static bool IsCFType(CompilerType type);
+  virtual bool IsCFType(lldb::opaque_compiler_type_t type) = 0;
   virtual bool IsErrorType(lldb::opaque_compiler_type_t type,
                            const ExecutionContext *exe_ctx) = 0;
   virtual CompilerType GetErrorType(swift::Mangle::ManglingFlavor flavor) = 0;
@@ -267,10 +293,15 @@ public:
 
   lldb::Format GetFormat(lldb::opaque_compiler_type_t type) override;
 
+  /// Swift display names are not prefixed with 'Swift', '__C' and the
+  /// debugger-generated module, so a formatter added for Array<Int> also
+  /// matches Swift.Array<Swift.Int>.
+  bool MatchFormattersByDisplayTypeName() const override { return true; }
+
   /// Unavailable hardcoded functions that don't make sense for Swift.
   /// \{
-  ConstString DeclContextGetName(void *opaque_decl_ctx) override { return {}; }
-  ConstString DeclContextGetScopeQualifiedName(void *opaque_decl_ctx) override {
+  std::string DeclContextGetName(void *opaque_decl_ctx) override { return {}; }
+  std::string DeclContextGetScopeQualifiedName(void *opaque_decl_ctx) override {
     return {};
   }
   bool DeclContextIsClassMethod(void *opaque_decl_ctx) override {
@@ -400,6 +431,7 @@ public:
   }
 
   CompilerType GetPointerDiffType(bool is_signed) override { return {}; }
+  CompilerType GetSizeType() override { return {}; }
 
   unsigned GetPtrAuthKey(lldb::opaque_compiler_type_t type) override;
   unsigned GetPtrAuthDiscriminator(lldb::opaque_compiler_type_t type) override;

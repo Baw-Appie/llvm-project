@@ -22,6 +22,8 @@
 #include "lldb/Target/Target.h"
 #include "lldb/ValueObject/ValueObjectConstResult.h"
 
+#include "llvm/Support/Error.h"
+
 // FIXME: we should not need this
 #include "Plugins/Language/ObjC/Cocoa.h"
 #include "lldb/lldb-enumerations.h"
@@ -72,10 +74,10 @@ SwiftArrayNativeBufferHandler::SwiftArrayNativeBufferHandler(
     ValueObject &valobj, lldb::addr_t native_ptr, CompilerType elem_type)
     : m_elem_type(elem_type), m_exe_ctx_ref(valobj.GetExecutionContextRef()), 
     m_valobj_sp(valobj.GetSP()) {
-  if (ConstString mangled = valobj.GetCompilerType().GetMangledTypeName())
-    m_is_embedded_swift =
-        SwiftLanguageRuntime::GetManglingFlavor(mangled.GetStringRef()) ==
-        ::swift::Mangle::ManglingFlavor::Embedded;
+  if (std::string mangled = valobj.GetCompilerType().GetMangledTypeName();
+      !mangled.empty())
+    m_is_embedded_swift = SwiftLanguageRuntime::GetManglingFlavor(mangled) ==
+                          ::swift::Mangle::ManglingFlavor::Embedded;
 
   if (native_ptr == LLDB_INVALID_ADDRESS)
     return;
@@ -106,9 +108,13 @@ SwiftArrayNativeBufferHandler::SwiftArrayNativeBufferHandler(
   size_t ptr_size = process_sp->GetAddressByteSize();
   Status error;
   lldb::addr_t next_read = native_ptr;
-  m_metadata_ptr = process_sp->ReadPointerFromMemory(next_read, error);
-  if (error.Fail())
+  llvm::Expected<lldb::addr_t> metadata_ptr =
+      process_sp->ReadPointerFromMemory(next_read);
+  if (!metadata_ptr) {
+    llvm::consumeError(metadata_ptr.takeError());
     return;
+  }
+  m_metadata_ptr = *metadata_ptr;
   next_read += ptr_size;
   m_reserved_word =
       process_sp->ReadUnsignedIntegerFromMemory(next_read, ptr_size, 0, error);
@@ -350,8 +356,8 @@ SwiftArrayBufferHandler::CreateBufferHandler(ValueObject &static_valobj) {
   lldb::ValueObjectSP valobj_sp =
       static_valobj.GetDynamicValue(lldb::eDynamicCanRunTarget);
   ValueObject &valobj = valobj_sp ? *valobj_sp : static_valobj;
-  llvm::StringRef valobj_typename(
-      valobj.GetCompilerType().GetTypeName().AsCString(""));
+  std::string valobj_typename_str = valobj.GetCompilerType().GetTypeName();
+  llvm::StringRef valobj_typename(valobj_typename_str);
 
   if (!valobj.GetTargetSP())
     return nullptr;
@@ -380,17 +386,19 @@ SwiftArrayBufferHandler::CreateBufferHandler(ValueObject &static_valobj) {
     ProcessSP process_sp(valobj.GetProcessSP());
     if (!process_sp)
       return nullptr;
-    Status error;
 
-    lldb::addr_t buffer_ptr = valobj.GetValueAsUnsigned(LLDB_INVALID_ADDRESS) +
-                              3 * process_sp->GetAddressByteSize();
-    buffer_ptr = process_sp->ReadPointerFromMemory(buffer_ptr, error);
-    if (error.Fail() || buffer_ptr == LLDB_INVALID_ADDRESS)
+    lldb::addr_t buffer_addr = valobj.GetValueAsUnsigned(LLDB_INVALID_ADDRESS) +
+                               3 * process_sp->GetAddressByteSize();
+    lldb::addr_t buffer_ptr =
+        llvm::expectedToOptional(process_sp->ReadPointerFromMemory(buffer_addr))
+            .value_or(LLDB_INVALID_ADDRESS);
+    if (buffer_ptr == LLDB_INVALID_ADDRESS)
       return nullptr;
 
     lldb::addr_t argmetadata_ptr =
-        process_sp->ReadPointerFromMemory(buffer_ptr, error);
-    if (error.Fail() || argmetadata_ptr == LLDB_INVALID_ADDRESS)
+        llvm::expectedToOptional(process_sp->ReadPointerFromMemory(buffer_ptr))
+            .value_or(LLDB_INVALID_ADDRESS);
+    if (argmetadata_ptr == LLDB_INVALID_ADDRESS)
       return nullptr;
 
     // Get the type of the array elements.
@@ -633,16 +641,13 @@ bool lldb_private::formatters::swift::ArraySyntheticFrontEnd::
 }
 
 llvm::Expected<size_t> lldb_private::formatters::swift::ArraySyntheticFrontEnd::
-    GetIndexOfChildWithName(ConstString name) {
+    GetIndexOfChildWithName(llvm::StringRef name) {
   if (!m_array_buffer)
-    return llvm::createStringError("Type has no child named '%s'",
-                                   name.AsCString(""));
-  const char *item_name = name.GetCString();
-  auto optional_idx = ExtractIndexFromString(item_name);
+    return llvm::createStringErrorV("Type has no child named '{0}'", name);
+  auto optional_idx = ExtractIndexFromString(name);
   if (!optional_idx ||
       optional_idx.value() >= CalculateNumChildrenIgnoringErrors())
-    return llvm::createStringError("Type has no child named '%s'",
-                                   name.AsCString(""));
+    return llvm::createStringErrorV("Type has no child named '{0}'", name);
   return optional_idx.value();
 }
 

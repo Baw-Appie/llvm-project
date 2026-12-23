@@ -13,10 +13,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "PluginAPI.h"
-#include "llvm/ADT/FunctionExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/CAS/ActionCache.h"
 #include "llvm/CAS/ObjectStore.h"
+#include "llvm/Support/Compiler.h"
 #include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -25,6 +26,17 @@ using namespace llvm;
 using namespace llvm::cas;
 
 namespace {
+
+/// The number of plugin callbacks that the current thread is running.
+static LLVM_THREAD_LOCAL unsigned PluginCallbackDepth = 0;
+
+/// Marks the current thread as running a callback from the plugin, which may
+/// run on one of the plugin's own threads or inside another call into the
+/// plugin, to check that the plugin isn't disposed of there.
+struct PluginCallbackScope {
+  PluginCallbackScope() { ++PluginCallbackDepth; }
+  ~PluginCallbackScope() { --PluginCallbackDepth; }
+};
 
 class PluginCASContext : public CASContext {
 public:
@@ -36,7 +48,15 @@ public:
   create(StringRef PluginPath, StringRef OnDiskPath,
          ArrayRef<std::pair<std::string, std::string>> PluginArgs);
 
-  ~PluginCASContext() { Functions.cas_dispose(c_cas); }
+  ~PluginCASContext() {
+    // In-flight requests keep the CAS alive, and their callbacks may run on
+    // the plugin's threads, which can't dispose of it. So clients must not
+    // release their last reference to the CAS while they have requests in
+    // flight, or from inside a callback.
+    assert(PluginCallbackDepth == 0 &&
+           "plugin CAS released from a plugin callback");
+    Functions.cas_dispose(c_cas);
+  }
 
   llcas_functions_t Functions{};
   llcas_cas_t c_cas = nullptr;
@@ -66,9 +86,8 @@ void PluginCASContext::printIDImpl(raw_ostream &OS, const CASID &ID) const {
   Functions.string_dispose(c_printed_id);
 }
 
-Expected<std::shared_ptr<PluginCASContext>> PluginCASContext::create(
-    StringRef PluginPath, StringRef OnDiskPath,
-    ArrayRef<std::pair<std::string, std::string>> PluginArgs) {
+/// Loads the plugin library at \p PluginPath and looks up its functions.
+static Expected<llcas_functions_t> loadPluginFunctions(StringRef PluginPath) {
   auto reportError = [PluginPath](const Twine &Description) -> Error {
     std::error_code EC = inconvertibleErrorCode();
     return createStringError(EC, "error loading '" + PluginPath +
@@ -93,9 +112,15 @@ Expected<std::shared_ptr<PluginCASContext>> PluginCASContext::create(
 #include "PluginAPI_functions.def"
 #undef CASPLUGINAPI_FUNCTION
 
-  llcas_cas_options_t c_opts = Functions.cas_options_create();
-  scope_exit DisposeOptions([&]() { Functions.cas_options_dispose(c_opts); });
+  return Functions;
+}
 
+/// Creates a \c llcas_cas_options_t for \p OnDiskPath and \p PluginArgs. On
+/// success the caller is responsible for disposing it.
+static Expected<llcas_cas_options_t>
+createPluginOptions(const llcas_functions_t &Functions, StringRef OnDiskPath,
+                    ArrayRef<std::pair<std::string, std::string>> PluginArgs) {
+  llcas_cas_options_t c_opts = Functions.cas_options_create();
   Functions.cas_options_set_client_version(c_opts, LLCAS_VERSION_MAJOR,
                                            LLCAS_VERSION_MINOR);
   SmallString<256> OnDiskPathBuf = OnDiskPath;
@@ -103,9 +128,26 @@ Expected<std::shared_ptr<PluginCASContext>> PluginCASContext::create(
   for (const auto &Pair : PluginArgs) {
     char *c_err = nullptr;
     if (Functions.cas_options_set_option(c_opts, Pair.first.c_str(),
-                                         Pair.second.c_str(), &c_err))
-      return errorAndDispose(c_err, Functions);
+                                         Pair.second.c_str(), &c_err)) {
+      Functions.cas_options_dispose(c_opts);
+      return PluginCASContext::errorAndDispose(c_err, Functions);
+    }
   }
+  return c_opts;
+}
+
+Expected<std::shared_ptr<PluginCASContext>> PluginCASContext::create(
+    StringRef PluginPath, StringRef OnDiskPath,
+    ArrayRef<std::pair<std::string, std::string>> PluginArgs) {
+  llcas_functions_t Functions{};
+  if (Error E = loadPluginFunctions(PluginPath).moveInto(Functions))
+    return std::move(E);
+
+  llcas_cas_options_t c_opts = nullptr;
+  if (Error E = createPluginOptions(Functions, OnDiskPath, PluginArgs)
+                    .moveInto(c_opts))
+    return std::move(E);
+  scope_exit DisposeOptions([&]() { Functions.cas_options_dispose(c_opts); });
 
   char *c_err = nullptr;
   llcas_cas_t c_cas = Functions.cas_create(c_opts, &c_err);
@@ -338,6 +380,7 @@ void PluginObjectStore::loadIfExistsAsync(
   };
   auto LoadObjCB = [](void *c_ctx, llcas_lookup_result_t c_result,
                       llcas_loaded_object_t c_obj, char *c_err) {
+    PluginCallbackScope Scope;
     auto getObjAndDispose =
         [&](LoadObjCtx *Ctx) -> Expected<std::optional<ObjectHandle>> {
       llvm::scope_exit _([Ctx]() { delete Ctx; });
@@ -589,6 +632,7 @@ void PluginActionCache::getImplAsync(
   };
   auto CacheGetCB = [](void *c_ctx, llcas_lookup_result_t c_result,
                        llcas_objectid_t c_value, char *c_err) {
+    PluginCallbackScope Scope;
     auto getValueAndDispose =
         [&](CacheGetCtx *Ctx) -> Expected<std::optional<CASID>> {
       llvm::scope_exit _([Ctx]() { delete Ctx; });
@@ -658,6 +702,7 @@ void PluginActionCache::putImplAsync(ArrayRef<uint8_t> ResolvedKey,
     unique_function<void(Error)> Callback;
   };
   auto CachePutCB = [](void *c_ctx, bool failed, char *c_err) {
+    PluginCallbackScope Scope;
     auto checkForErrorAndDispose = [&](CachePutCtx *Ctx) -> Error {
       llvm::scope_exit _([Ctx]() { delete Ctx; });
       if (failed)
@@ -712,4 +757,80 @@ cas::createPluginCASDatabases(
   auto CAS = std::make_shared<PluginObjectStore>(Ctx);
   auto AC = std::make_shared<PluginActionCache>(std::move(Ctx));
   return std::make_pair(std::move(CAS), std::move(AC));
+}
+
+/// Loads the plugin and calls \p Fn with a \c llcas_cas_options_t for
+/// \p OnDiskPath and \p PluginArgs, converting the returned
+/// \c llcas_validation_result_t.
+static Expected<ValidationResult> callPluginValidationFunction(
+    StringRef PluginPath, StringRef OnDiskPath,
+    ArrayRef<std::pair<std::string, std::string>> PluginArgs,
+    function_ref<Expected<llcas_validation_result_t>(
+        const llcas_functions_t &, llcas_cas_options_t, char **)>
+        Fn) {
+  llcas_functions_t Functions{};
+  if (Error E = loadPluginFunctions(PluginPath).moveInto(Functions))
+    return std::move(E);
+
+  llcas_cas_options_t c_opts = nullptr;
+  if (Error E = createPluginOptions(Functions, OnDiskPath, PluginArgs)
+                    .moveInto(c_opts))
+    return std::move(E);
+  scope_exit DisposeOptions([&]() { Functions.cas_options_dispose(c_opts); });
+
+  char *c_err = nullptr;
+  llcas_validation_result_t Result;
+  if (Error E = Fn(Functions, c_opts, &c_err).moveInto(Result))
+    return std::move(E);
+  switch (Result) {
+  case LLCAS_VALIDATION_RESULT_VALID:
+    return ValidationResult::Valid;
+  case LLCAS_VALIDATION_RESULT_RECOVERED:
+    return ValidationResult::Recovered;
+  case LLCAS_VALIDATION_RESULT_SKIPPED:
+    return ValidationResult::Skipped;
+  case LLCAS_VALIDATION_RESULT_ERROR:
+    return PluginCASContext::errorAndDispose(c_err, Functions);
+  }
+  // The plugin is outside of our control, so an unknown result is an error
+  // rather than unreachable. Include the plugin's error message, if any.
+  std::string Msg;
+  raw_string_ostream OS(Msg);
+  OS << "unknown validation result " << static_cast<int>(Result) << " from '"
+     << PluginPath << "'";
+  if (c_err) {
+    OS << ": " << c_err;
+    Functions.string_dispose(c_err);
+  }
+  return createStringError(Msg);
+}
+
+Expected<ValidationResult> cas::validatePluginCASDatabasesIfNeeded(
+    StringRef PluginPath, StringRef OnDiskPath,
+    ArrayRef<std::pair<std::string, std::string>> PluginArgs, bool CheckHash,
+    bool ForceValidation) {
+  return callPluginValidationFunction(
+      PluginPath, OnDiskPath, PluginArgs,
+      [&](const llcas_functions_t &Functions, llcas_cas_options_t c_opts,
+          char **c_err) -> Expected<llcas_validation_result_t> {
+        if (!Functions.cas_validate_if_needed)
+          return createStringError(
+              make_error_code(std::errc::not_supported),
+              "plugin cas doesn't support validate-if-needed");
+        return Functions.cas_validate_if_needed(c_opts, CheckHash,
+                                                ForceValidation, c_err);
+      });
+}
+
+Expected<ValidationResult> cas::recoverPluginCASDatabases(
+    StringRef PluginPath, StringRef OnDiskPath,
+    ArrayRef<std::pair<std::string, std::string>> PluginArgs) {
+  return callPluginValidationFunction(
+      PluginPath, OnDiskPath, PluginArgs,
+      [&](const llcas_functions_t &Functions, llcas_cas_options_t c_opts,
+          char **c_err) -> Expected<llcas_validation_result_t> {
+        if (!Functions.cas_recover_ondisk_data)
+          return createStringError("plugin cas doesn't support recovery");
+        return Functions.cas_recover_ondisk_data(c_opts, c_err);
+      });
 }

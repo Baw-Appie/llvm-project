@@ -476,9 +476,7 @@ public:
   SymbolFile *GetSymbolFile() { return m_symbol_file; }
   const SymbolFile *GetSymbolFile() const { return m_symbol_file; }
 
-  ConstString GetName();
-
-  ConstString GetBaseName();
+  std::string GetName();
 
   llvm::Expected<uint64_t> GetByteSize(ExecutionContextScope *exe_scope);
 
@@ -495,9 +493,7 @@ public:
 
   lldb::TypeSP GetTypedefType();
 
-  ConstString GetName() const { return m_name; }
-
-  ConstString GetQualifiedName();
+  std::string GetQualifiedName();
 
   bool ReadFromMemory(ExecutionContext *exe_ctx, lldb::addr_t address,
                       AddressType address_type, DataExtractor &data);
@@ -576,7 +572,7 @@ public:
   void SetPayload(Payload opaque_payload) { m_payload = opaque_payload; }
 
 protected:
-  ConstString m_name;
+  std::string m_name;
   SymbolFile *m_symbol_file = nullptr;
   /// The symbol context in which this type is defined.
   SymbolContextScope *m_context = nullptr;
@@ -602,7 +598,7 @@ private:
   /// get a compile error.
   friend class lldb_private::SymbolFileCommon;
 
-  Type(lldb::user_id_t uid, SymbolFile *symbol_file, ConstString name,
+  Type(lldb::user_id_t uid, SymbolFile *symbol_file, std::string name,
        std::optional<uint64_t> byte_size, SymbolContextScope *context,
        lldb::user_id_t encoding_uid, EncodingDataType encoding_uid_type,
        const Declaration &decl, const CompilerType &compiler_qual_type,
@@ -658,9 +654,9 @@ public:
 
   lldb::ModuleSP GetModule() const;
 
-  ConstString GetName() const;
+  std::string GetName() const;
 
-  ConstString GetDisplayTypeName() const;
+  std::string GetDisplayTypeName() const;
 
   TypeImpl GetPointerType() const;
 
@@ -733,10 +729,11 @@ public:
   TypeMemberImpl() = default;
 
   TypeMemberImpl(const lldb::TypeImplSP &type_impl_sp, uint64_t bit_offset,
-                 ConstString name, uint32_t bitfield_bit_size = 0,
+                 std::string name, uint32_t bitfield_bit_size = 0,
                  bool is_bitfield = false)
-      : m_type_impl_sp(type_impl_sp), m_bit_offset(bit_offset), m_name(name),
-        m_bitfield_bit_size(bitfield_bit_size), m_is_bitfield(is_bitfield) {}
+      : m_type_impl_sp(type_impl_sp), m_bit_offset(bit_offset),
+        m_name(std::move(name)), m_bitfield_bit_size(bitfield_bit_size),
+        m_is_bitfield(is_bitfield) {}
 
   TypeMemberImpl(const lldb::TypeImplSP &type_impl_sp, uint64_t bit_offset)
       : m_type_impl_sp(type_impl_sp), m_bit_offset(bit_offset),
@@ -747,7 +744,7 @@ public:
 
   const lldb::TypeImplSP &GetTypeImpl() { return m_type_impl_sp; }
 
-  ConstString GetName() const { return m_name; }
+  llvm::StringRef GetName() const { return m_name; }
 
   uint64_t GetBitOffset() const { return m_bit_offset; }
 
@@ -764,7 +761,7 @@ public:
 protected:
   lldb::TypeImplSP m_type_impl_sp;
   uint64_t m_bit_offset = 0;
-  ConstString m_name;
+  std::string m_name;
   uint32_t m_bitfield_bit_size = 0; // Bit size for bitfield members only
   bool m_is_bitfield = false;
 };
@@ -784,22 +781,16 @@ public:
   TypeAndOrName() = default;
   TypeAndOrName(lldb::TypeSP &type_sp);
   TypeAndOrName(const CompilerType &compiler_type);
-  TypeAndOrName(const char *type_str);
-  TypeAndOrName(ConstString &type_const_string);
 
   bool operator==(const TypeAndOrName &other) const;
 
   bool operator!=(const TypeAndOrName &other) const;
 
-  ConstString GetName() const;
+  std::string GetName() const;
 
   CompilerType GetCompilerType() const { return m_compiler_type; }
 
-  void SetName(ConstString type_name);
-
-  void SetName(const char *type_name_cstr);
-
-  void SetName(llvm::StringRef name);
+  void SetName(std::string type_name);
 
   void SetTypeSP(lldb::TypeSP type_sp);
 
@@ -819,7 +810,7 @@ public:
 
 private:
   CompilerType m_compiler_type;
-  ConstString m_type_name;
+  std::string m_type_name;
 };
 
 class TypeMemberFunctionImpl {
@@ -827,15 +818,14 @@ public:
   TypeMemberFunctionImpl() = default;
 
   TypeMemberFunctionImpl(const CompilerType &type, const CompilerDecl &decl,
-                         const std::string &name,
-                         const lldb::MemberFunctionKind &kind)
-      : m_type(type), m_decl(decl), m_name(name), m_kind(kind) {}
+                         std::string name, const lldb::MemberFunctionKind &kind)
+      : m_type(type), m_decl(decl), m_name(std::move(name)), m_kind(kind) {}
 
   bool IsValid();
 
-  ConstString GetName() const;
+  llvm::StringRef GetName() const;
 
-  ConstString GetMangledName() const;
+  std::string GetMangledName() const;
 
   CompilerType GetType() const;
 
@@ -855,7 +845,7 @@ protected:
 private:
   CompilerType m_type;
   CompilerDecl m_decl;
-  ConstString m_name;
+  std::string m_name;
   lldb::MemberFunctionKind m_kind = lldb::eMemberFunctionKindUnknown;
 };
 
@@ -863,7 +853,7 @@ class TypeEnumMemberImpl {
 public:
   TypeEnumMemberImpl() : m_name("<invalid>") {}
 
-  TypeEnumMemberImpl(const lldb::TypeImplSP &integer_type_sp, ConstString name,
+  TypeEnumMemberImpl(const lldb::TypeImplSP &integer_type_sp, std::string name,
                      const llvm::APSInt &value);
 
   TypeEnumMemberImpl(const TypeEnumMemberImpl &rhs) = default;
@@ -872,7 +862,7 @@ public:
 
   bool IsValid() { return m_valid; }
 
-  ConstString GetName() const { return m_name; }
+  llvm::StringRef GetName() const { return m_name; }
 
   const lldb::TypeImplSP &GetIntegerType() const { return m_integer_type_sp; }
 
@@ -882,7 +872,7 @@ public:
 
 protected:
   lldb::TypeImplSP m_integer_type_sp;
-  ConstString m_name;
+  std::string m_name;
   llvm::APSInt m_value;
   bool m_valid = false;
 };

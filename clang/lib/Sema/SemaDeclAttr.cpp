@@ -54,6 +54,7 @@
 #include "clang/Sema/SemaBPF.h"
 #include "clang/Sema/SemaCUDA.h"
 #include "clang/Sema/SemaHLSL.h"
+#include "clang/Sema/SemaHexagon.h"
 #include "clang/Sema/SemaInternal.h"
 #include "clang/Sema/SemaM68k.h"
 #include "clang/Sema/SemaMIPS.h"
@@ -357,16 +358,27 @@ static void checkAttrArgsAreCapabilityObjs(Sema &S, Decl *D,
   if (Sidx == AL.getNumArgs()) {
     // If we don't have any capability arguments, the attribute implicitly
     // refers to 'this'. So we need to make sure that 'this' exists, i.e. we're
-    // a non-static method, and that the class is a (scoped) capability.
-    const auto *MD = dyn_cast<const CXXMethodDecl>(D);
-    if (MD && !MD->isStatic()) {
-      const CXXRecordDecl *RD = MD->getParent();
+    // a non-static method, and that the class is a (scoped) capability. A
+    // function pointer field is likewise called through an object, which the
+    // attribute then refers to.
+    const RecordDecl *RD = nullptr;
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(D)) {
+      if (!MD->isStatic())
+        RD = MD->getParent();
+    } else if (const auto *FD = dyn_cast<FieldDecl>(D)) {
+      RD = FD->getParent();
+      // Attributes after the record's closing brace aren't applied yet.
+      // ActOnFields checks the field then (CheckFieldCapabilityAttrs).
+      if (RD && !RD->isCompleteDefinition())
+        return;
+    }
+    if (RD) {
       // FIXME -- need to check this again on template instantiation
       if (!checkRecordDeclForAttr<CapabilityAttr>(RD) &&
           !checkRecordDeclForAttr<ScopedLockableAttr>(RD))
         S.Diag(AL.getLoc(),
                diag::warn_thread_attribute_not_on_capability_member)
-            << AL << MD->getParent();
+            << AL << RD << isa<FieldDecl>(D);
     } else {
       S.Diag(AL.getLoc(), diag::warn_thread_attribute_not_on_non_static_member)
           << AL;
@@ -400,13 +412,13 @@ static void checkAttrArgsAreCapabilityObjs(Sema &S, Decl *D,
 
     QualType ArgTy = ArgExp->getType();
 
-    // A pointer to member expression of the form  &MyClass::mu is treated
-    // specially -- we need to look at the type of the member.
+    // A pointer to member expression of the form &MyClass::mu is treated
+    // specially -- we need to look at the type of the member. The analysis
+    // reads it as that member of any object.
     if (const auto *UOp = dyn_cast<UnaryOperator>(ArgExp))
       if (UOp->getOpcode() == UO_AddrOf)
-        if (const auto *DRE = dyn_cast<DeclRefExpr>(UOp->getSubExpr()))
-          if (DRE->getDecl()->isCXXInstanceMember())
-            ArgTy = DRE->getDecl()->getType();
+        if (const auto *MPT = ArgTy->getAs<MemberPointerType>())
+          ArgTy = MPT->getPointeeType();
 
     // First see if we can just cast to record type, or pointer to record type.
     const auto *RD = getRecordDecl(ArgTy);
@@ -498,7 +510,7 @@ static bool checkThreadSafetyAttrSubject(Sema &S, Decl *D, const ParsedAttr &AL,
 bool Sema::checkInstantiatedThreadSafetyAttrs(const Decl *D, const Attr *A) {
   if (!isa<AssertCapabilityAttr, AcquireCapabilityAttr,
            TryAcquireCapabilityAttr, ReleaseCapabilityAttr,
-           RequiresCapabilityAttr, LocksExcludedAttr>(A))
+           RequiresCapabilityAttr, LocksExcludedAttr, LockReturnedAttr>(A))
     return true;
 
   const auto *VD = dyn_cast<ValueDecl>(D);
@@ -507,7 +519,9 @@ bool Sema::checkInstantiatedThreadSafetyAttrs(const Decl *D, const Attr *A) {
 
   // Parameters of template functions need to be re-checked during
   // instantiation because their types might have been dependent.
-  if (const auto *PVD = dyn_cast<ParmVarDecl>(VD)) {
+  // lock_returned does not apply to scoped_lockable references.
+  if (const auto *PVD = dyn_cast<ParmVarDecl>(VD);
+      PVD && !isa<LockReturnedAttr>(A)) {
     if (isCallbackOrDependent(PVD->getType()))
       return true;
     return checkFunParamsAreScopedLockable(*this, PVD, *A);
@@ -517,6 +531,36 @@ bool Sema::checkInstantiatedThreadSafetyAttrs(const Decl *D, const Attr *A) {
     return true;
 
   return checkThreadSafetyValueDeclIsFunPtr(*this, VD, *A);
+}
+
+template <typename AttrType> static bool isAttrWithoutArgsImpl(const Attr *A) {
+  const auto *TA = dyn_cast<AttrType>(A);
+  return TA && TA->args_size() == 0;
+}
+
+// Note: avoid folding over a lambda that names the pack; GCC 7 rejects it
+// ("parameter packs not expanded with '...'").
+template <typename... AttrTypes> static bool isAttrWithoutArgs(const Attr *A) {
+  return (... || isAttrWithoutArgsImpl<AttrTypes>(A));
+}
+
+void Sema::CheckFieldCapabilityAttrs(const RecordDecl *Record) {
+  std::optional<bool> IsCapability;
+  for (const FieldDecl *FD : Record->fields()) {
+    for (const Attr *A : FD->attrs()) {
+      // The attributes that may have no capability arguments.
+      if (!isAttrWithoutArgs<AcquireCapabilityAttr, ReleaseCapabilityAttr,
+                             TryAcquireCapabilityAttr, AssertCapabilityAttr>(A))
+        continue;
+      if (!IsCapability)
+        IsCapability = checkRecordDeclForAttr<CapabilityAttr>(Record) ||
+                       checkRecordDeclForAttr<ScopedLockableAttr>(Record);
+      if (!*IsCapability)
+        Diag(A->getLocation(),
+             diag::warn_thread_attribute_not_on_capability_member)
+            << A << Record << /*IsField=*/true;
+    }
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -689,6 +733,9 @@ static bool checkTryLockFunAttrCommon(Sema &S, Decl *D, const ParsedAttr &AL,
 }
 
 static void handleLockReturnedAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  if (!checkThreadSafetyAttrSubject(S, D, AL))
+    return;
+
   // check that the argument is lockable object
   SmallVector<Expr*, 1> Args;
   checkAttrArgsAreCapabilityObjs(S, D, AL, Args);
@@ -1363,6 +1410,16 @@ static void handleNonNullAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
     NonNullArgs.push_back(Idx);
   }
 
+  // If an argument was specified and there was an attribute ignored warning
+  // issued for it, do not apply the nonnull attribute without any arguments as
+  // that has incorrect semantics in a function like:
+  //   __attribute__((nonnull(1))) void f(int val, int *ptr);
+  // because that will signal that 'ptr' is nonnull when it's not intended to
+  // be marked as such. However, continue on if there is at least one valid
+  // parameter index.
+  if (AL.getNumArgs() != 0 && NonNullArgs.empty())
+    return;
+
   // If no arguments were specified to __attribute__((nonnull)) then all pointer
   // arguments have a nonnull attribute; warn if there aren't any. Skip this
   // check if the attribute came from a macro expansion or a template
@@ -1605,11 +1662,16 @@ static void handleOwnershipAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   for (unsigned i = 1; i < AL.getNumArgs(); ++i) {
     Expr *Ex = AL.getArgAsExpr(i);
     ParamIdx Idx;
-    if (!S.checkFunctionOrMethodParameterIndex(D, AL, i, Ex, Idx))
+    if (!S.checkFunctionOrMethodParameterIndex(D, AL, i, Ex, Idx,
+                                               /*CanIndexImplicitThis=*/true))
       return;
 
-    // Is the function argument a pointer type?
-    QualType T = getFunctionOrMethodParamType(D, Idx.getASTIndex());
+    // Is the function argument a pointer type? The implicit 'this' parameter is
+    // always a pointer type, so it is accepted by ownership_takes/holds and
+    // rejected by ownership_returns (which requires an integer).
+    QualType T = Idx.isThis()
+                     ? cast<CXXMethodDecl>(D)->getThisType()
+                     : getFunctionOrMethodParamType(D, Idx.getASTIndex());
     int Err = -1;  // No error
     switch (K) {
       case OwnershipAttr::Takes:
@@ -2107,9 +2169,9 @@ static void handleNakedAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
 // ExprWithCleanups). We could expand this to perform control-flow analysis for
 // more complex patterns.
 static bool isKnownToAlwaysThrow(const FunctionDecl *FD) {
-  if (!FD->hasBody())
-    return false;
   const Stmt *Body = FD->getBody();
+  if (!Body)
+    return false;
   const Stmt *OnlyStmt = nullptr;
 
   if (const auto *Compound = dyn_cast<CompoundStmt>(Body)) {
@@ -2299,21 +2361,6 @@ static void handleVecReturnAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   }
 
   D->addAttr(::new (S.Context) VecReturnAttr(S.Context, AL));
-}
-
-static void handleDependencyAttr(Sema &S, Scope *Scope, Decl *D,
-                                 const ParsedAttr &AL) {
-  if (isa<ParmVarDecl>(D)) {
-    // [[carries_dependency]] can only be applied to a parameter if it is a
-    // parameter of a function declaration or lambda.
-    if (!(Scope->getFlags() & clang::Scope::FunctionDeclarationScope)) {
-      S.Diag(AL.getLoc(),
-             diag::err_carries_dependency_param_not_function_decl);
-      return;
-    }
-  }
-
-  D->addAttr(::new (S.Context) CarriesDependencyAttr(S.Context, AL));
 }
 
 static void handleUnusedAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
@@ -2687,8 +2734,9 @@ static void handleFeatureAvailabilityAttr(Sema &S, Decl *D,
     S.Diag(p.first->getLocation(), diag::note_feature_incompatible1)
         << p.first->getFeatureAttributeStr();
   } else if (!p.first)
-    D->addAttr(DomainAvailabilityAttr::Create(S.Context, II->getName(),
-                                              IsUnavailable, AL));
+    D->addAttr(
+        DomainAvailabilityAttr::Create(S.Context, II->getName(), IsUnavailable,
+                                       AL.getArgAsIdent(0)->getLoc(), AL));
 }
 
 AvailabilityAttr *Sema::mergeAndInferAvailabilityAttr(
@@ -3793,13 +3841,18 @@ bool Sema::checkTargetAttr(SourceLocation LiteralLoc, StringRef AttrStr) {
              << Unsupported << None << CurFeature << Target;
   }
 
+  if (ParsedAttrs.BranchProtection.empty()) {
+    if (!ParsedAttrs.SignReturnAddrHardening.empty())
+      return Diag(LiteralLoc,
+                  diag::warn_attribute_harden_pac_ret_requires_pac_ret);
+    return false;
+  }
+
   TargetInfo::BranchProtectionInfo BPI{};
   StringRef DiagMsg;
-  if (ParsedAttrs.BranchProtection.empty())
-    return false;
+
   if (!Context.getTargetInfo().validateBranchProtection(
-          ParsedAttrs.BranchProtection, ParsedAttrs.CPU, BPI,
-          Context.getLangOpts(), DiagMsg)) {
+          ParsedAttrs, BPI, Context.getLangOpts(), DiagMsg)) {
     if (DiagMsg.empty())
       return Diag(LiteralLoc, diag::warn_unsupported_target_attribute)
              << Unsupported << None << "branch-protection" << Target;
@@ -3808,6 +3861,19 @@ bool Sema::checkTargetAttr(SourceLocation LiteralLoc, StringRef AttrStr) {
   }
   if (!DiagMsg.empty())
     Diag(LiteralLoc, diag::warn_unsupported_branch_protection_spec) << DiagMsg;
+
+  if (!ParsedAttrs.SignReturnAddrHardening.empty()) {
+    auto SignReturnAddrHardenOpt =
+        Context.getTargetInfo().parseSignReturnAddressHardening(
+            ParsedAttrs.SignReturnAddrHardening);
+    if (!SignReturnAddrHardenOpt)
+      return Diag(LiteralLoc, diag::err_invalid_harden_pac_ret_spec)
+             << ParsedAttrs.SignReturnAddrHardening;
+
+    if (BPI.SignReturnAddr == LangOptions::SignReturnAddressScopeKind::None)
+      return Diag(LiteralLoc,
+                  diag::warn_attribute_harden_pac_ret_requires_pac_ret);
+  }
 
   return false;
 }
@@ -4288,8 +4354,7 @@ static bool handleFormatAttrCommon(Sema &S, Decl *D, const ParsedAttr &AL,
 
   // In C++ the implicit 'this' function parameter also counts, and they are
   // counted from one.
-  bool HasImplicitThisParam = hasImplicitObjectParameter(D);
-  Info->NumArgs = getFunctionOrMethodNumParams(D) + HasImplicitThisParam;
+  Info->NumArgs = getFunctionOrMethodNumParams(D, /*IncludeThis=*/true);
 
   Info->Identifier = AL.getArgAsIdent(0)->getIdentifierInfo();
   StringRef Format = Info->Identifier->getName();
@@ -4325,7 +4390,7 @@ static bool handleFormatAttrCommon(Sema &S, Decl *D, const ParsedAttr &AL,
   // FIXME: Do we need to bounds check?
   unsigned ArgIdx = Info->FormatStringIdx - 1;
 
-  if (HasImplicitThisParam) {
+  if (hasImplicitObjectParameter(D)) {
     if (ArgIdx == 0) {
       S.Diag(AL.getLoc(),
              diag::err_format_attribute_implicit_this_format_string)
@@ -5609,15 +5674,23 @@ static void handleGlobalAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   if (FD->isInlineSpecified() && !S.getLangOpts().CUDAIsDevice)
     S.Diag(FD->getBeginLoc(), diag::warn_kern_is_inline) << FD;
 
-  if (AL.getKind() == ParsedAttr::AT_DeviceKernel)
-    D->addAttr(::new (S.Context) DeviceKernelAttr(S.Context, AL));
-  else
-    D->addAttr(::new (S.Context) CUDAGlobalAttr(S.Context, AL));
+  switch (AL.getKind()) {
+  case ParsedAttr::AT_DeviceKernel:
+    if (!D->hasAttr<DeviceKernelAttr>())
+      D->addAttr(::new (S.Context) DeviceKernelAttr(S.Context, AL));
+    break;
+  case ParsedAttr::AT_CUDAGlobal:
+    if (!D->hasAttr<CUDAGlobalAttr>())
+      D->addAttr(::new (S.Context) CUDAGlobalAttr(S.Context, AL));
+    break;
+  default:
+    llvm_unreachable("Unexpected attribute kind");
+  }
   // In host compilation the kernel is emitted as a stub function, which is
   // a helper function for launching the kernel. The instructions in the helper
   // function has nothing to do with the source code of the kernel. Do not emit
   // debug info for the stub function to avoid confusing the debugger.
-  if (S.LangOpts.HIP && !S.LangOpts.CUDAIsDevice)
+  if (S.LangOpts.HIP && !S.LangOpts.CUDAIsDevice && !D->hasAttr<NoDebugAttr>())
     D->addAttr(NoDebugAttr::CreateImplicit(S.Context));
 }
 
@@ -6324,7 +6397,10 @@ static void handleLaunchBoundsAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
 static std::pair<Expr *, int>
 makeClusterDimsArgExpr(Sema &S, Expr *E, const CUDAClusterDimsAttr &AL,
                        const unsigned Idx) {
-  if (!E || S.DiagnoseUnexpandedParameterPack(E))
+  if (!E)
+    return {nullptr, 1};
+
+  if (S.DiagnoseUnexpandedParameterPack(E))
     return {};
 
   // Accept template arguments for now as they depend on something else.
@@ -6338,18 +6414,23 @@ makeClusterDimsArgExpr(Sema &S, Expr *E, const CUDAClusterDimsAttr &AL,
         << &AL << Idx << AANT_ArgumentIntegerConstant << E->getSourceRange();
     return {};
   }
-  // Make sure we can fit it in 4 bits.
-  if (!I->isIntN(4)) {
-    S.Diag(E->getExprLoc(), diag::err_ice_too_large)
-        << toString(*I, 10, false) << 4 << /*Unsigned=*/1;
-    return {};
-  }
   if (*I < 0) {
     S.Diag(E->getExprLoc(), diag::warn_attribute_argument_n_negative)
         << &AL << Idx << E->getSourceRange();
+    return {};
+  }
+  // Make sure we can fit it in 8 bits, so the product below cannot overflow.
+  if (!I->isIntN(8)) {
+    S.Diag(E->getExprLoc(), diag::err_ice_too_large)
+        << toString(*I, 10, false) << 8 << /*Unsigned=*/1;
+    return {};
   }
 
-  return {ConstantExpr::Create(S.getASTContext(), E, APValue(*I)),
+  ExprResult Result = S.DefaultLvalueConversion(E);
+  if (!Result.isUsable())
+    return {};
+
+  return {ConstantExpr::Create(S.getASTContext(), Result.get(), APValue(*I)),
           I->getZExtValue()};
 }
 
@@ -6510,299 +6591,6 @@ static void handleXRayLogArgsAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
 /* TO_UPSTREAM(BoundsSafety) ON*/
 namespace {
 
-// Shared context used by the flat pre-checkers to track state while walking
-// nested pointer types.
-class LateBoundsAttrDiagContext {
-public:
-  Sema &S;
-  StringRef DiagName;
-  SourceLocation Loc;
-  unsigned Level;
-  Expr *AttrArg;
-  bool ScopeCheck;
-  bool AutoPtrAttributed = false;
-
-  // Pre-check for counted_by family. Sets CountInBytes = true for pointers
-  // whose pointee has unknown size, and AllowRedecl = true when descending
-  // into a function-prototype subwalk.
-  //
-  // Emits:
-  // - err_count_attr_not_on_ptr_or_flexible_array_member
-  // - err_bounds_safety_atomic_unsupported_attribute
-  // - err_bounds_safety_conflicting_pointer_attributes
-  // - err_bounds_safety_conflicting_count_range_attributes
-  // - err_bounds_safety_complete_array_with_count
-  // - err_bounds_safety_sized_by_array
-  // - err_multiple_coupled_decls_in_bounds_safety_dynamic_count
-  // - err_counted_by_attr_pointee_unknown_size
-  bool diagnoseCountAttributedTypeShape(QualType DeclTy, bool &CountInBytes,
-                                        bool OrNull, bool AllowRedecl) {
-    const Type *T = DeclTy.getTypePtr();
-
-    // Sugar types with special semantics — must be checked before generic
-    // desugar.
-    if (const auto *AT = dyn_cast<AttributedType>(T)) {
-      llvm::SaveAndRestore<bool> Local(AutoPtrAttributed);
-      if (AT->getAttrKind() == attr::PtrAutoAttr)
-        AutoPtrAttributed = true;
-      return diagnoseCountAttributedTypeShape(
-          AT->getModifiedType(), CountInBytes, OrNull, AllowRedecl);
-    }
-
-    // A __terminated_by pointer cannot also carry a count or range attribute
-    // unless the terminator was auto-inferred via __ptrauto.
-    if (const auto *VTT = dyn_cast<ValueTerminatedType>(T)) {
-      if (Level == 0 && !AutoPtrAttributed) {
-        S.Diag(Loc, diag::err_bounds_safety_terminated_by_wrong_pointer_type);
-        return false;
-      }
-      return diagnoseCountAttributedTypeShape(VTT->desugar(), CountInBytes,
-                                              OrNull, AllowRedecl);
-    }
-
-    // At Level 0 we either diagnose, or canonicalize and compare for
-    // AllowRedecl.
-    if (const auto *CAT = dyn_cast<CountAttributedType>(T)) {
-      if (Level == 0) {
-        if (!AllowRedecl) {
-          S.Diag(Loc, diag::err_bounds_safety_conflicting_pointer_attributes)
-              << /*pointer*/ CAT->isPointerType() << /*count*/ 2;
-          return false;
-        }
-        // AllowRedecl: canonicalize the new count expression and compare
-        // against the existing one.
-        ExprResult CanonCount = S.CanonicalizeBoundsCountExpr(
-            AttrArg, CountInBytes, OrNull, ScopeCheck, CAT->isArrayType());
-        if (CanonCount.isInvalid())
-          return false;
-        llvm::FoldingSetNodeID NewID, OldID;
-        CanonCount.get()->Profile(NewID, S.Context, /*Canonical=*/true);
-        if (const Expr *OldCnt = CAT->getCountExpr())
-          OldCnt->Profile(OldID, S.Context, /*Canonical=*/true);
-        if (NewID != OldID) {
-          S.Diag(Loc, diag::err_bounds_safety_conflicting_pointer_attributes)
-              << /*pointer*/ CAT->isPointerType() << /*count*/ 2;
-          return false;
-        }
-        return true;
-      }
-      return diagnoseCountAttributedTypeShape(CAT->desugar(), CountInBytes,
-                                              OrNull, AllowRedecl);
-    }
-
-    if (const auto *DRPT = dyn_cast<DynamicRangePointerType>(T)) {
-      if (Level == 0) {
-        S.Diag(Loc, diag::err_bounds_safety_conflicting_count_range_attributes);
-        return false;
-      }
-      return diagnoseCountAttributedTypeShape(DRPT->desugar(), CountInBytes,
-                                              OrNull, AllowRedecl);
-    }
-
-    // Generic desugar for all other sugar types (ParenType, MacroQualifiedType,
-    // ElaboratedType, TypeOfType, etc.)
-    QualType Desugared = DeclTy.getSingleStepDesugaredType(S.Context);
-    if (Desugared != DeclTy)
-      return diagnoseCountAttributedTypeShape(Desugared, CountInBytes, OrNull,
-                                              AllowRedecl);
-
-    // Non-sugar types below — all sugar is already stripped at this point.
-
-    // Function prototypes force AllowRedecl=true for the sub-walk.
-    if (const auto *FPT = dyn_cast<FunctionProtoType>(T))
-      return diagnoseCountAttributedTypeShape(FPT->getReturnType(),
-                                              CountInBytes, OrNull,
-                                              /*AllowRedecl=*/true);
-    if (const auto *FPT = dyn_cast<FunctionNoProtoType>(T))
-      return diagnoseCountAttributedTypeShape(FPT->getReturnType(),
-                                              CountInBytes, OrNull,
-                                              /*AllowRedecl=*/true);
-
-    // An AtomicType wrapping a pointer: emit the diagnostic but return true so
-    // the visitor still constructs the atomic type. Its shape prevents
-    // ConstructBoundsSafetyPointerType::VisitAtomicTypeLoc from re-emitting
-    // the same diagnostic.
-    if (const auto *ATy = dyn_cast<AtomicType>(T)) {
-      if (ATy->getValueType()->isPointerType()) {
-        unsigned DiagIndex = CountInBytes ? 3 : 2;
-        if (OrNull)
-          DiagIndex += 2;
-        S.Diag(Loc, diag::err_bounds_safety_atomic_unsupported_attribute)
-            << DiagIndex;
-        return true;
-      }
-      // Atomic of non-pointer falls through to the leaf check below.
-    }
-
-    if (const auto *AT = S.Context.getAsArrayType(DeclTy)) {
-      if (Level == 0) {
-        if (AT->hasAttr(attr::ArrayDecayDiscardsCountInParameters))
-          return diagnoseCountAttributedTypeShape(
-              S.Context.getArrayDecayedType(QualType(AT, 0)), CountInBytes,
-              OrNull, AllowRedecl);
-        if (AT->isIncompleteArrayType()) {
-          if (CountInBytes) {
-            S.Diag(Loc, diag::err_bounds_safety_sized_by_array) << DiagName;
-            return false;
-          }
-          return true;
-        }
-        S.Diag(Loc, diag::err_bounds_safety_complete_array_with_count);
-        return false;
-      }
-      --Level;
-      llvm::SaveAndRestore<bool> Local(AutoPtrAttributed, false);
-      bool InnerOK = diagnoseCountAttributedTypeShape(
-          AT->getElementType(), CountInBytes, OrNull, AllowRedecl);
-      if (!InnerOK)
-        return false;
-      // Count attributes on the element of an array type are not supported yet
-      S.Diag(Loc,
-             diag::err_multiple_coupled_decls_in_bounds_safety_dynamic_count);
-      return false;
-    }
-
-    if (const auto *PT = dyn_cast<PointerType>(T)) {
-      auto FAttr = PT->getPointerAttributes();
-      if (FAttr.hasUpperBound() && !AutoPtrAttributed) {
-        S.Diag(Loc, diag::err_bounds_safety_conflicting_count_bound_attributes)
-            << DiagName << (FAttr.hasLowerBound() ? 0 : 1);
-        return false;
-      }
-      if (Level != 0) {
-        --Level;
-        llvm::SaveAndRestore<bool> Local(AutoPtrAttributed, false);
-        return diagnoseCountAttributedTypeShape(
-            PT->getPointeeType(), CountInBytes, OrNull, AllowRedecl);
-      }
-    }
-
-    // T is a pointer type at Level == 0 or T is not a pointer type.
-    Sema::BoundsAttrFlags Flags;
-    Flags.CountInBytes = CountInBytes;
-    Flags.OrNull = OrNull;
-    // TODO: Change this function to use `BoundsAttrFlags` directly in its
-    // parameters then we can make `ValidateBoundsAttrTypeShape` a tail call.
-    if (!S.ValidateBoundsAttrTypeShape(DeclTy, Loc, SourceRange(Loc), Flags))
-      return false;
-    // For error recovery when __counted_by(_or_null) is used in error but
-    // __sized_by(_or_null) would be a correct replacement.
-    CountInBytes = Flags.CountInBytes;
-    return true;
-  }
-
-  // Pre-check for ended-by.
-  //
-  // Emits:
-  // - err_count_attr_not_on_ptr_or_flexible_array_member
-  // - err_bounds_safety_atomic_unsupported_attribute
-  // - err_bounds_safety_conflicting_count_range_attributes
-  // - err_bounds_safety_conflicting_pointer_attributes
-  bool diagnoseDynamicRangePointerTypeShape(QualType DeclTy, bool AllowRedecl) {
-    const Type *T = DeclTy.getTypePtr();
-
-    // Sugar types with special semantics — must be checked before generic
-    // desugar.
-    if (const auto *AT = dyn_cast<AttributedType>(T)) {
-      llvm::SaveAndRestore<bool> Local(AutoPtrAttributed);
-      if (AT->getAttrKind() == attr::PtrAutoAttr)
-        AutoPtrAttributed = true;
-      return diagnoseDynamicRangePointerTypeShape(AT->getModifiedType(),
-                                                  AllowRedecl);
-    }
-
-    // A __terminated_by pointer cannot also carry a count or range attribute
-    // unless the terminator was auto-inferred via __ptrauto.
-    if (const auto *VTT = dyn_cast<ValueTerminatedType>(T)) {
-      if (Level == 0 && !AutoPtrAttributed) {
-        S.Diag(Loc, diag::err_bounds_safety_terminated_by_wrong_pointer_type);
-        return false;
-      }
-      return diagnoseDynamicRangePointerTypeShape(VTT->desugar(), AllowRedecl);
-    }
-
-    if (const auto *CAT = dyn_cast<CountAttributedType>(T)) {
-      if (Level == 0) {
-        S.Diag(Loc, diag::err_bounds_safety_conflicting_count_range_attributes);
-        return false;
-      }
-      return diagnoseDynamicRangePointerTypeShape(CAT->desugar(), AllowRedecl);
-    }
-
-    // At Level 0 we diagnose outright conflicts, or canonicalize and compare
-    // for AllowRedecl.
-    if (const auto *DRPT = dyn_cast<DynamicRangePointerType>(T)) {
-      if (Level == 0) {
-        if (DRPT->getEndPointer() == nullptr)
-          return true;
-        if (!AllowRedecl) {
-          S.Diag(Loc, diag::err_bounds_safety_conflicting_pointer_attributes)
-              << /*pointer*/ 1 << /*end*/ 3;
-          return false;
-        }
-        ExprResult CanonEnd =
-            S.CanonicalizeRangeEndPtrExpr(AttrArg, ScopeCheck);
-        if (CanonEnd.isInvalid())
-          return false;
-        llvm::FoldingSetNodeID NewID, OldID;
-        CanonEnd.get()->Profile(NewID, S.Context, /*Canonical=*/true);
-        DRPT->getEndPointer()->Profile(OldID, S.Context, /*Canonical=*/true);
-        if (NewID != OldID) {
-          S.Diag(Loc, diag::err_bounds_safety_conflicting_pointer_attributes)
-              << /*pointer*/ 1 << /*end*/ 3;
-          return false;
-        }
-        return true;
-      }
-      return diagnoseDynamicRangePointerTypeShape(DRPT->desugar(), AllowRedecl);
-    }
-
-    // Generic desugar for all other sugar types (ParenType, MacroQualifiedType,
-    // ElaboratedType, TypeOfType, etc.)
-    QualType Desugared = DeclTy.getSingleStepDesugaredType(S.Context);
-    if (Desugared != DeclTy)
-      return diagnoseDynamicRangePointerTypeShape(Desugared, AllowRedecl);
-
-    // Non-sugar types below — all sugar is already stripped at this point.
-    if (const auto *FPT = dyn_cast<FunctionProtoType>(T))
-      return diagnoseDynamicRangePointerTypeShape(FPT->getReturnType(),
-                                                  AllowRedecl);
-    if (const auto *FPT = dyn_cast<FunctionNoProtoType>(T))
-      return diagnoseDynamicRangePointerTypeShape(FPT->getReturnType(),
-                                                  AllowRedecl);
-
-    // Like the counted_by case, we emit the diagnostic but return true.
-    if (const auto *ATy = dyn_cast<AtomicType>(T)) {
-      if (ATy->getValueType()->isPointerType()) {
-        S.Diag(Loc, diag::err_bounds_safety_atomic_unsupported_attribute)
-            << /*ended_by*/ 6;
-        return true;
-      }
-      // Atomic of non-pointer falls through to the leaf check below.
-    }
-
-    if (const auto *PT = dyn_cast<PointerType>(T)) {
-      auto FAttr = PT->getPointerAttributes();
-      if (FAttr.hasUpperBound() && !AutoPtrAttributed) {
-        S.Diag(Loc, diag::err_bounds_safety_conflicting_count_bound_attributes)
-            << DiagName << (FAttr.hasLowerBound() ? 0 : 1);
-        return false;
-      }
-      if (Level != 0) {
-        --Level;
-        llvm::SaveAndRestore<bool> Local(AutoPtrAttributed, false);
-        return diagnoseDynamicRangePointerTypeShape(PT->getPointeeType(),
-                                                    AllowRedecl);
-      }
-    }
-
-    // T is a pointer type at Level == 0 or T is not a pointer type.
-    Sema::BoundsAttrFlags Flags;
-    Flags.IsEndedBy = true;
-    return S.ValidateBoundsAttrTypeShape(DeclTy, Loc, SourceRange(Loc), Flags);
-  }
-};
-
 template<typename Derived>
 class ConstructDynamicBoundType
     : public TypeVisitor<Derived, QualType> {
@@ -6817,22 +6605,40 @@ protected:
   const StringRef DiagName;
   Expr *ArgExpr;
   SourceLocation Loc;
+  Sema::BoundsAttrFlags Flags;
   const BoundsAttributedType *ConstructedType = nullptr;
   unsigned Level;
   bool ScopeCheck;
   bool AllowRedecl;
   bool AutoPtrAttributed = false;
+  bool ShapeCheckedLevelZero = false;
   bool AtomicErrorEmitted = false;
 
 public:
   explicit ConstructDynamicBoundType(Sema &S, unsigned Level,
                                      const StringRef DiagName, Expr *ArgExpr,
-                                     SourceLocation Loc, bool ScopeCheck,
-                                     bool AllowRedecl)
-      : S(S), DiagName(DiagName), ArgExpr(ArgExpr), Loc(Loc), Level(Level),
-        ScopeCheck(ScopeCheck), AllowRedecl(AllowRedecl) {}
+                                     SourceLocation Loc,
+                                     Sema::BoundsAttrFlags Flags,
+                                     bool ScopeCheck, bool AllowRedecl)
+      : S(S), DiagName(DiagName), ArgExpr(ArgExpr), Loc(Loc), Flags(Flags),
+        Level(Level), ScopeCheck(ScopeCheck), AllowRedecl(AllowRedecl) {}
 
   QualType Visit(QualType T) {
+    // Validate applying the attribute at this level is we are going to apply
+    // it.
+    //
+    // Skip for Function types. The attribute targets the return type. Firing on
+    // the function type itself would emit a spurious "attribute only applies to
+    // a pointer" error and abort before reaching the return type.
+    // VisitFunctionProtoType / VisitFunctionNoProtoType recurse on the return
+    // type at the same Level, where the validation fires on the actual wrap
+    // target.
+    if (Level == 0 && !ShapeCheckedLevelZero && !T->isFunctionType()) {
+      ShapeCheckedLevelZero = true;
+      if (!S.ValidateBoundsAttrTypeShape(T, Loc, SourceRange(Loc), Flags,
+                                         DiagName, AllowRedecl, ArgExpr))
+        return QualType();
+    }
     SplitQualType SQT = T.split();
     QualType InnerTy = BaseClass::Visit(SQT.Ty);
     if (InnerTy.isNull())
@@ -6846,14 +6652,44 @@ public:
   }
 
   QualType VisitType(const Type *T) {
-    if (const auto *PTy = T->getAs<PointerType>())
-      return VisitPointerType(PTy);
-    assert(false && "pre-check should have rejected non-pointer leaf type");
+    // Fallback visitor for type classes without a dedicated visitor.
+
+    // Generic fallback for **sugar** without a dedicated visitor (e.g.
+    // `BTFTagAttributedType` and `TemplateSpecializationType`)
+    //
+    // FIXME: This generic desugar approach doesn't try to rebuild the types on
+    // return which means they will be dropped from the AST (rdar://185244036).
+    //
+    // Note several important type sugars do not take this path due to having
+    // their own visitors (e.g. `TypedefType` and `AttributedType`).
+    //
+    // This is here because we need to explicitly do `Visit(T_desugared)` so
+    // that other visitor methods in this class get a chance to be called. E.g.
+    // this sugar type wraps an `AttributedType` which we want to handle.
+    //
+    QualType QT(T, 0);
+    QualType Desugared = QT.getSingleStepDesugaredType(S.Context);
+
+    if (Desugared != QT)
+      return Visit(Desugared);
+
+    // T is a non-sugar, non-pointer, non-array type, so there is no pointer nor
+    // array here for the bounds attribute to attach to. Run the type-shape
+    // check to emit the diagnostic. Reachable when the requested `Level`
+    // exceeds the type's pointer nesting, e.g. an out-of-range level from API
+    // Notes.
+    bool Valid = S.ValidateBoundsAttrTypeShape(QT, Loc, SourceRange(Loc), Flags,
+                                               DiagName, AllowRedecl, ArgExpr);
+    assert(!Valid &&
+           "T should have been rejected because its not an array or pointer");
+    (void)Valid;
     return QualType();
   }
 
   QualType VisitParenType(const ParenType *T) {
     QualType InnerTy = Visit(T->getInnerType());
+    if (InnerTy.isNull())
+      return QualType();
     return S.Context.getParenType(InnerTy);
   }
 
@@ -6883,7 +6719,28 @@ public:
     BoundsSafetyPointerAttributes FAttr = T->getPointerAttributes();
 
     if (FAttr.hasUpperBound() && !AutoPtrAttributed) {
-      assert(false && "pre-check should have rejected conflicting count+bound");
+      assert(Level != 0 && "wide pointer at same level as dynamic bound "
+                           "pointer should've been rejected already");
+      // We are handling a case like:
+      //
+      // int* __counted_by(count) * __bidi_indexable
+      //
+      // and we are on the outer most pointer. Currently we don't allow this
+      // situation and historically we have diagnosed this using
+      // `err_bounds_safety_conflicting_count_bound_attributes`. However, that
+      // is really confusing because that diagnostic is meant for
+      //
+      // int* __counted_by(count) __bidi_indexable
+      //
+      //
+      // Technically we could call `ValidateBoundsAttrTypeShape` here instead of
+      // emitting the diagnostic directly but that would be an abuse of the API
+      // because it would be emitting the same diagnostic because it **thinks**
+      // we want to diagnose something like `int* __counted_by(count)
+      // __bidi_indexable` instead of the nested pointer situation.
+      // FIXME: This diagnostic is confusing (rdar://184349713).
+      S.Diag(Loc, diag::err_bounds_safety_conflicting_count_bound_attributes)
+          << DiagName << (FAttr.hasLowerBound() ? 0 : 1);
       return QualType();
     }
 
@@ -6953,13 +6810,81 @@ public:
 
   QualType VisitMacroQualifiedType(const MacroQualifiedType *T) {
     QualType NewTy = Visit(T->desugar());
+    if (NewTy.isNull())
+      return QualType();
     return S.Context.getMacroQualifiedType(NewTy, T->getMacroIdentifier());
   }
 
-  // FIXME: Would like to apply AttributedType(attr::CountedBy/SizedBy[OrNull])
-  // but this may trigger additional needed fixes.
+  // Shared handler for the "named alias" family of sugar (e.g. `TypedefType`)
+  QualType HandleNamedAliasType(const Type *Orig, QualType Desugared) {
+    // `TypeOfExprType` and `DecltypeType` are only sugar when non-dependent; a
+    // dependent one desugars to itself. It shouldn't be possible for us to
+    // see a dependent `TypeOfExprType` or `DecltypeType` because those only
+    // occur in templates that aren't fully instantiated and we only apply the
+    // attribute when the template is fully instantiated. So in principle this
+    // assert should never fire. However, to be more robust try to defensively
+    // to handle this.
+    assert(Desugared.getTypePtr() != Orig && "Sugar type desugared to itself");
+    // In non-assert builds avoid the infinite recursion.
+    if (Desugared.getTypePtr() == Orig)
+      return VisitType(Orig);
+
+    // Reject a bounds attribute on a function type reached through a *name*
+    // (typedef / __typeof__ / C++ using):
+    //
+    //   reject: typedef int *fn_t(int); fn_t f __counted_by(g);
+    //   allow:  int *__counted_by(n) f(int n);      // direct return
+    //   allow:  int *__counted_by(n) (*fp)(int n);  // function pointer
+    //
+    // Reaching this "named alias" handler means the function type was named
+    // through sugar. Directly-written function types (bare, or wrapped in
+    // transparent declarator sugar such as parentheses, a calling-convention
+    // AttributedType, or a MacroQualifiedType) dispatch to their own visitors
+    // and stay valid, so a bounds attribute there still applies to the return
+    // type. `isFunctionType()` desugars, so this also sees a function type
+    // wrapped in an AttributedType / MacroQualifiedType between the name and
+    // the function. Function pointers are at Level > 0 and are unaffected.
+    if (Level == 0 && Desugared->isFunctionType()) {
+      bool Valid = S.ValidateBoundsAttrTypeShape(Desugared, Loc, SourceRange(Loc),
+                                                 Flags, DiagName, AllowRedecl,
+                                                 ArgExpr);
+      assert(!Valid &&
+             "function type reached through sugar should be rejected");
+      (void)Valid;
+      return QualType();
+    }
+
+    return Visit(Desugared);
+  }
+
+  // FIXME: We shouldn't strip named sugars from the constructed type
+  // (rdar://185140320).
   QualType VisitTypedefType(const TypedefType *T) {
-    return Visit(T->desugar());
+    return HandleNamedAliasType(T, T->desugar());
+  }
+
+  // FIXME: We shouldn't strip named sugars from the constructed type
+  // (rdar://185140320).
+  QualType VisitUsingType(const UsingType *T) {
+    return HandleNamedAliasType(T, T->desugar());
+  }
+
+  // FIXME: We shouldn't strip named sugars from the constructed type
+  // (rdar://185140320).
+  QualType VisitTypeOfExprType(const TypeOfExprType *T) {
+    return HandleNamedAliasType(T, T->desugar());
+  }
+
+  // FIXME: We shouldn't strip named sugars from the constructed type
+  // (rdar://185140320).
+  QualType VisitTypeOfType(const TypeOfType *T) {
+    return HandleNamedAliasType(T, T->desugar());
+  }
+
+  // FIXME: We shouldn't strip named sugars from the constructed type
+  // (rdar://185140320).
+  QualType VisitDecltypeType(const DecltypeType *T) {
+    return HandleNamedAliasType(T, T->desugar());
   }
 
   QualType VisitArrayType(const ArrayType *T) {
@@ -7003,32 +6928,30 @@ public:
 
 class ConstructCountAttributedType :
   public ConstructDynamicBoundType<ConstructCountAttributedType> {
-  bool CountInBytes;
-  bool OrNull;
-
 public:
   explicit ConstructCountAttributedType(Sema &S, unsigned Level,
                                         const StringRef DiagName, Expr *ArgE,
                                         SourceLocation Loc, bool CountInBytes,
                                         bool OrNull, bool AllowRedecl,
                                         bool ScopeCheck = false)
-      : ConstructDynamicBoundType(S, Level, DiagName, ArgE, Loc, ScopeCheck,
-                                  AllowRedecl),
-        CountInBytes(CountInBytes), OrNull(OrNull) {
+      : ConstructDynamicBoundType(
+            S, Level, DiagName, ArgE, Loc,
+            Sema::BoundsAttrFlags{CountInBytes, OrNull, /*IsEndedBy=*/false},
+            ScopeCheck, AllowRedecl) {
     assert(ArgExpr->getType()->isIntegralOrEnumerationType() &&
            "pre-check should have rewritten non-integral count to literal 0");
   }
 
   QualType BuildDynamicBoundType(QualType CanonTy) {
-    assert((CountInBytes || !CanonTy->isPointerType() ||
+    assert((Flags.CountInBytes || !CanonTy->isPointerType() ||
             !(CanonTy->getPointeeType()->isAlwaysIncompleteType() ||
               CanonTy->getPointeeType()->isFunctionType() ||
               CanonTy->getPointeeType()->isSizelessType() ||
               CanonTy->getPointeeType()
                   ->isStructureTypeWithFlexibleArrayMember())) &&
            "pre-check should have flipped CountInBytes for bad pointee");
-    QualType Ty = S.BuildCountAttributedType(CanonTy, ArgExpr, CountInBytes,
-                                             OrNull, ScopeCheck);
+    QualType Ty = S.BuildCountAttributedType(
+        CanonTy, ArgExpr, Flags.CountInBytes, Flags.OrNull, ScopeCheck);
     assert(ConstructedType == nullptr);
     ConstructedType = Ty->getAs<CountAttributedType>();
     return Ty;
@@ -7076,14 +6999,23 @@ public:
     if (NewElementTy.isNull())
       return QualType();
 
-    assert(T->getPointeeType() == NewElementTy &&
-           "pre-check should have rejected count on array element");
+    // If the element type changed it means a __counted_by attribute was
+    // applied. A __counted_by like attribute on an array's element type is not
+    // supported. E.g.: 'int * __counted_by(n) p[5][10]')
+    //
+    // FIXME: This diagnostic's wording is misleading for this case (there is a
+    // single declaration and nothing "coupled") rdar://184258982.
+    if (T->getElementType() != NewElementTy) {
+      S.Diag(Loc,
+             diag::err_multiple_coupled_decls_in_bounds_safety_dynamic_count);
+      return QualType();
+    }
     return QualType(T, 0);
   }
 
   QualType VisitIncompleteArrayType(const IncompleteArrayType *T) {
     if (Level == 0) {
-      assert(!CountInBytes &&
+      assert(!Flags.CountInBytes &&
              "pre-check should have rejected sized_by on incomplete array");
       return BuildDynamicBoundType(QualType(T, 0));
     }
@@ -7226,8 +7158,11 @@ public:
       Sema &S, unsigned Level, const StringRef DiagName, Expr *ArgExpr,
       SourceLocation Loc, bool AllowRedecl, bool ScopeCheck = false,
       std::optional<TypeCoupledDeclRefInfo> StartPtrInfo = std::nullopt)
-      : ConstructDynamicBoundType(S, Level, DiagName, ArgExpr, Loc, ScopeCheck,
-                                  AllowRedecl),
+      : ConstructDynamicBoundType(S, Level, DiagName, ArgExpr, Loc,
+                                  Sema::BoundsAttrFlags{/*CountInBytes=*/false,
+                                                        /*OrNull=*/false,
+                                                        /*IsEndedBy=*/true},
+                                  ScopeCheck, AllowRedecl),
         StartPtrInfo(StartPtrInfo) {
     assert(ArgExpr->getType()->isPointerType());
   }
@@ -7878,7 +7813,7 @@ void Sema::applyPtrCountedByEndedByAttr(Decl *D, unsigned Level,
 
   // This cannot be const because `diagnoseCountAttributedTypeShape` may modify
   // Flags.CountInBytes.
-  auto Flags = getBoundsAttrFlags(Kind);
+  auto Flags = BoundsAttrFlags::get(Kind);
 
   if (!Flags.IsEndedBy) {
     // Nullability as indicated by _Nonnull or _Nullable. Does not impact
@@ -7976,6 +7911,8 @@ void Sema::applyPtrCountedByEndedByAttr(Decl *D, unsigned Level,
   }
 
   if (Info.Ty->isArrayType() && Info.EffectiveLevel > 0) {
+    // FIXME: This diagnostic is misleading because it fires for complete arrays
+    // too (rdar://184258376).
     auto ErrDiag =
         Diag(Loc,
              diag::
@@ -8009,12 +7946,6 @@ void Sema::applyPtrCountedByEndedByAttr(Decl *D, unsigned Level,
       StartPtrInfo = TypeCoupledDeclRefInfo(Info.VD, /*Deref=*/Level != 0);
     }
 
-    LateBoundsAttrDiagContext DiagCtx{*this, DiagName, Loc,
-                                      Level, AttrArg,  Info.ScopeCheck};
-    if (!DiagCtx.diagnoseDynamicRangePointerTypeShape(
-            Info.DeclTy, /*AllowRedecl=*/OriginatesInAPINotes))
-      return;
-
     auto TypeConstructor = ConstructDynamicRangePointerType(
         *this, Level, DiagName, AttrArg, Loc, OriginatesInAPINotes,
         Info.ScopeCheck, StartPtrInfo);
@@ -8022,9 +7953,6 @@ void Sema::applyPtrCountedByEndedByAttr(Decl *D, unsigned Level,
     HadAtomicError = TypeConstructor.hadAtomicError();
     ConstructedType = TypeConstructor.getConstructedType();
   } else {
-    LateBoundsAttrDiagContext DiagCtx{*this, DiagName, Loc,
-                                      Level, AttrArg,  Info.ScopeCheck};
-
     if (!AttrArg->getType()->isIntegralOrEnumerationType()) {
       Diag(Loc, diag::err_attribute_argument_type_for_bounds_safety_count)
           << DiagName;
@@ -8032,15 +7960,7 @@ void Sema::applyPtrCountedByEndedByAttr(Decl *D, unsigned Level,
       // DefaultLvalueConversion and the count is itself a __counted_by value,
       // clang will go down a fiery stack overflow.
       AttrArg = ActOnIntegerConstant(AttrArg->getBeginLoc(), 0).get();
-
-      // Walker needs to see the rewritten version of AttrArg.
-      DiagCtx.AttrArg = AttrArg;
     }
-
-    if (!DiagCtx.diagnoseCountAttributedTypeShape(
-            Info.DeclTy, Flags.CountInBytes, Flags.OrNull,
-            /*AllowRedecl=*/OriginatesInAPINotes))
-      return;
 
     auto TypeConstructor = ConstructCountAttributedType(
         *this, Level, DiagName, AttrArg, Loc, Flags.CountInBytes, Flags.OrNull,
@@ -8842,8 +8762,16 @@ static void handleNoPFPAttrField(Sema &S, Decl *D, const ParsedAttr &AL) {
   D->addAttr(NoFieldProtectionAttr::Create(S.Context, AL));
 }
 
-// TO_UPSTREAM(BoundsSafety) Rename to indicate not just fields and counted_by.
+// Only reached for a GNU counted_by-family attribute that
+// -fexperimental-late-parse-attributes late-parses as a declaration attribute;
+// every other one is handled by HandleCountedByAttrOnType.
+// FIXME: Remove once late parsing switches over to the type-attribute path.
+// See https://github.com/llvm/llvm-project/issues/166411.
 static void handleCountedByAttrField(Sema &S, Decl *D, const ParsedAttr &AL) {
+  // Already applied, or diagnosed, as a type attribute.
+  if (AL.isUsedAsTypeAttr())
+    return;
+
   /* TO_UPSTREAM(BoundsSafety) ON */
   if (!S.getLangOpts().BoundsSafetyAttributes && !isa<FieldDecl>(D)) {
     // In upstream 'counted_by' is subjected to FieldDecl only, whereas internally,
@@ -8851,8 +8779,7 @@ static void handleCountedByAttrField(Sema &S, Decl *D, const ParsedAttr &AL) {
     // cases when the counted_by is applied to non-field decl without
     // -fbounds-safety.
     S.Diag(AL.getLoc(), diag::err_attribute_wrong_decl_type_str)
-        << AL.getAttrName()->getName() << AL.isRegularKeywordAttribute()
-        << "non-static data members";
+        << AL << AL.isRegularKeywordAttribute() << "non-static data members";
     AL.setInvalid();
     return;
   }
@@ -8892,36 +8819,21 @@ static void handleCountedByAttrField(Sema &S, Decl *D, const ParsedAttr &AL) {
   if (!CountExpr)
     return;
 
-  bool CountInBytes;
-  bool OrNull;
-  switch (AL.getKind()) {
-  case ParsedAttr::AT_CountedBy:
-    CountInBytes = false;
-    OrNull = false;
-    break;
-  case ParsedAttr::AT_CountedByOrNull:
-    CountInBytes = false;
-    OrNull = true;
-    break;
-  case ParsedAttr::AT_SizedBy:
-    CountInBytes = true;
-    OrNull = false;
-    break;
-  case ParsedAttr::AT_SizedByOrNull:
-    CountInBytes = true;
-    OrNull = true;
-    break;
-  default:
-    llvm_unreachable("unexpected counted_by family attribute");
-  }
-
-  FieldDecl *FD = cast<FieldDecl>(D);
-  if (S.CheckCountedByAttrOnField(FD, CountExpr, CountInBytes, OrNull))
+  auto *FD = cast<FieldDecl>(D);
+  Sema::BoundsAttrFlags Flags = Sema::BoundsAttrFlags::get(AL.getKind());
+  if (!S.ValidateBoundsAttrTypeShape(FD->getType(), AL.getLoc(), AL.getRange(),
+                                     Flags, /*AttrSpelling=*/{},
+                                     /*AllowRedecl=*/false, /*AttrArg=*/nullptr,
+                                     /*UpdateFlags=*/false))
+    return;
+  if (S.CheckCountedByAttrOnField(FD, CountExpr, Flags.CountInBytes,
+                                  Flags.OrNull))
     return;
 
   QualType CAT = S.BuildCountAttributedArrayOrPointerType(
-      FD->getType(), CountExpr, CountInBytes, OrNull);
-  FD->setType(CAT);
+      FD->getType(), CountExpr, Flags.CountInBytes, Flags.OrNull);
+  if (!CAT.isNull())
+    FD->setType(CAT);
 }
 
 static void handleFunctionReturnThunksAttr(Sema &S, Decl *D,
@@ -9044,9 +8956,22 @@ static void handleHandleAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   D->addAttr(Attr::Create(S.Context, Argument, AL));
 }
 
-template<typename Attr>
 static void handleUnsafeBufferUsage(Sema &S, Decl *D, const ParsedAttr &AL) {
-  D->addAttr(Attr::Create(S.Context, AL));
+  StringRef Category;
+  if (AL.getAttrName()->getName() == "unsafe_buffer_usage_in_container") {
+    if (!AL.checkExactlyNumArgs(S, 0))
+      return;
+    Category = "container";
+  } else if (AL.getNumArgs() != 0) {
+    SourceLocation Loc;
+    if (!S.checkStringLiteralArgumentAttr(AL, 0, Category, &Loc))
+      return;
+    if (Category != "container") {
+      S.Diag(Loc, diag::warn_attribute_type_not_supported) << AL << Category;
+      return;
+    }
+  }
+  D->addAttr(UnsafeBufferUsageAttr::Create(S.Context, Category, AL));
 }
 
 static void handleCFGuardAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
@@ -9102,180 +9027,6 @@ static void handleEnforceTCBAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   }
 
   D->addAttr(AttrTy::Create(S.Context, Argument, AL));
-}
-
-static bool typedMemoryTypesAreEquivalentOrDependent(const ASTContext &Context,
-                                                     QualType SourceType,
-                                                     QualType DestinationType) {
-  SourceType = Context.getCanonicalType(SourceType).getUnqualifiedType();
-  DestinationType =
-      Context.getCanonicalType(DestinationType).getUnqualifiedType();
-  if (SourceType->isDependentType() || DestinationType->isDependentType())
-    return true;
-  return SourceType == DestinationType;
-}
-
-static void handleTypedMemory(Sema &S, Decl *D, const ParsedAttr &AL) {
-  if (!S.getLangOpts().TypedMemoryOperations)
-    return;
-
-  FunctionDecl *SourceDecl = D->getAsFunction();
-  if (isFunctionOrMethodVariadic(D) || isInstanceMethod(D)) {
-    S.Diag(SourceDecl->getBeginLoc(), diag::err_tmo_function_kind_error)
-        << 0 << SourceDecl << (isFunctionOrMethodVariadic(D) ? 0 : 1);
-    AL.setInvalid();
-    return;
-  }
-
-  auto Loc = AL.getLoc();
-  if (!SourceDecl) {
-    auto *ND = cast<NamedDecl>(D);
-    S.Diag(Loc, diag::err_tmo_function_kind_error) << 0 << ND << 3;
-    AL.setInvalid();
-    return;
-  }
-  if (AL.getNumArgs() < 2) {
-    S.Diag(Loc, diag::err_attribute_too_few_arguments) << AL;
-    AL.setInvalid();
-    return;
-  }
-  if (AL.getNumArgs() > 3) {
-    S.Diag(Loc, diag::err_attribute_too_many_arguments) << AL;
-    AL.setInvalid();
-    return;
-  }
-  Expr *TargetExpr = AL.getArgAsExpr(0);
-  FunctionDecl *TargetDecl = nullptr;
-  DeclarationNameInfo TargetName;
-  if (auto *DRE = dyn_cast<DeclRefExpr>(TargetExpr)) {
-    TargetDecl = dyn_cast<FunctionDecl>(DRE->getDecl());
-    TargetName = DRE->getNameInfo();
-    if (!TargetDecl) {
-      S.Diag(Loc, diag::err_tmo_function_kind_error)
-          << DRE->getSourceRange() << 1 << DRE->getNameInfo().getName() << 3;
-      AL.setInvalid();
-      return;
-    }
-  } else if (auto *ULE = dyn_cast<UnresolvedLookupExpr>(TargetExpr)) {
-    TargetDecl = S.ResolveSingleFunctionTemplateSpecialization(ULE, true);
-    TargetName = ULE->getNameInfo();
-    if (!TargetDecl) {
-      S.Diag(Loc, diag::err_tmo_rewrite_target_is_overloaded)
-          << TargetName.getName();
-      if (ULE->getType() == S.Context.OverloadTy)
-        S.NoteAllOverloadCandidates(ULE);
-      AL.setInvalid();
-      return;
-    }
-  } else {
-    S.Diag(Loc, diag::err_tmo_function_kind_error)
-        << TargetExpr->getSourceRange() << 1 << TargetExpr << 3;
-    AL.setInvalid();
-    return;
-  }
-
-  TargetDecl = TargetDecl->getCanonicalDecl();
-  ParamIdx InferredParameterIdx;
-  if (!S.checkFunctionOrMethodParameterIndex(D, AL, 1, AL.getArgAsExpr(1),
-                                             InferredParameterIdx))
-    return;
-
-  auto *InferredParam =
-      SourceDecl->getParamDecl(InferredParameterIdx.getASTIndex());
-  auto SizeType = InferredParam->getType();
-  auto isIntegerOrDependentNonArrayType = [](QualType QT) -> bool {
-    auto *T = QT->getUnqualifiedDesugaredType();
-    if (T->isIntegerType())
-      return true;
-    if (T->isDependentSizedArrayType())
-      return false;
-    return T->isDependentType();
-  };
-  if (!isIntegerOrDependentNonArrayType(SizeType)) {
-    S.Diag(Loc, diag::err_tmo_invalid_inferred_parameter_type)
-        << InferredParameterIdx.getSourceIndex() << SizeType
-        << InferredParam->getLocation();
-    AL.setInvalid();
-    return;
-  }
-
-  if (!hasFunctionProto(TargetDecl) || isFunctionOrMethodVariadic(TargetDecl) ||
-      isInstanceMethod(TargetDecl)) {
-    unsigned MessageSelector = !hasFunctionProto(TargetDecl)            ? 2u
-                               : isFunctionOrMethodVariadic(TargetDecl) ? 1u
-                                                                        : 0u;
-    S.Diag(Loc, diag::err_tmo_function_kind_error)
-        << 1 << TargetDecl << MessageSelector;
-    AL.setInvalid();
-    return;
-  }
-
-  auto reportTargetTypeMismatchError = [&]() {
-    std::vector<QualType> ExpectedArguments;
-    for (size_t I = 0; I < InferredParameterIdx.getSourceIndex(); I++)
-      ExpectedArguments.push_back(SourceDecl->getParamDecl(I)->getType());
-    ExpectedArguments.push_back(S.Context.getIntTypeForBitwidth(64, false));
-    for (size_t I = InferredParameterIdx.getSourceIndex();
-         I < SourceDecl->getNumParams(); I++)
-      ExpectedArguments.push_back(SourceDecl->getParamDecl(I)->getType());
-    FunctionProtoType::ExtProtoInfo EPI = {};
-    auto ExpectedType = S.Context.getFunctionType(SourceDecl->getReturnType(),
-                                                  ExpectedArguments, EPI);
-    S.Diag(Loc, diag::err_tmo_rewrite_target_type_mismatch)
-        << TargetDecl->getNameInfo().getName() << ExpectedType
-        << TargetDecl->getType();
-    S.Diag(TargetDecl->getLocation(),
-           diag::note_tmo_rewrite_target_type_mismatch);
-    AL.setInvalid();
-  };
-
-  if (!typedMemoryTypesAreEquivalentOrDependent(S.Context,
-                                                TargetDecl->getReturnType(),
-                                                SourceDecl->getReturnType())) {
-    reportTargetTypeMismatchError();
-    return;
-  }
-
-  if (getFunctionOrMethodNumParams(TargetDecl) !=
-      getFunctionOrMethodNumParams(SourceDecl) + 1) {
-    reportTargetTypeMismatchError();
-    return;
-  }
-
-  auto *TargetTypeDescriptorParam = getFunctionOrMethodParam(
-      TargetDecl, InferredParameterIdx.getASTIndex() + 1);
-  auto TargetTypeDescriptorType = TargetTypeDescriptorParam->getType();
-  if (!TargetTypeDescriptorType->isDependentType()) {
-    if (!TargetTypeDescriptorType->isIntegerType() ||
-        S.Context.getTypeSize(TargetTypeDescriptorType) != 64) {
-      reportTargetTypeMismatchError();
-      return;
-    }
-  }
-
-  size_t SourceParameterIdx = 0;
-  size_t TargetParameterIdx = 0;
-  for (; SourceParameterIdx < getFunctionOrMethodNumParams(SourceDecl);
-       SourceParameterIdx++, TargetParameterIdx++) {
-    auto *SourceParamDecl =
-        getFunctionOrMethodParam(SourceDecl, SourceParameterIdx);
-    auto *TargetParamDecl =
-        getFunctionOrMethodParam(TargetDecl, TargetParameterIdx);
-    if (!typedMemoryTypesAreEquivalentOrDependent(S.Context,
-                                                  SourceParamDecl->getType(),
-                                                  TargetParamDecl->getType())) {
-      reportTargetTypeMismatchError();
-      return;
-    }
-    if (SourceParameterIdx == InferredParameterIdx.getASTIndex())
-      TargetParameterIdx++;
-  }
-  if (AL.isInvalid())
-    return;
-
-  auto *TMA = ::new (S.Context)
-      TypedMemoryAttr(S.Context, AL, TargetDecl, InferredParameterIdx);
-  D->addAttr(TMA);
 }
 
 template <typename AttrTy, typename ConflictingAttrTy>
@@ -9555,7 +9306,7 @@ static void handlePersonalityAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
 /// the attribute applies to decls.  If the attribute is a type attribute, just
 /// silently ignore it if a GNU attribute.
 static void
-ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
+ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
                      const Sema::ProcessDeclAttributeOptions &Options) {
   if (AL.isInvalid() || AL.getKind() == ParsedAttr::IgnoredAttribute)
     return;
@@ -9733,6 +9484,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
   case ParsedAttr::AT_BTFDeclTag:
     handleBTFDeclTagAttr(S, D, AL);
     break;
+  case ParsedAttr::AT_HexagonHLXVectorStackLimit:
+    S.Hexagon().handleHLXVectorStackLimitAttr(D, AL);
+    break;
   case ParsedAttr::AT_WebAssemblyExportName:
     S.Wasm().handleWebAssemblyExportNameAttr(D, AL);
     break;
@@ -9777,9 +9531,6 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_Availability:
     handleAvailabilityAttr(S, D, AL);
-    break;
-  case ParsedAttr::AT_CarriesDependency:
-    handleDependencyAttr(S, scope, D, AL);
     break;
   case ParsedAttr::AT_CPUDispatch:
   case ParsedAttr::AT_CPUSpecific:
@@ -9843,7 +9594,7 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     S.SYCL().handleKernelAttr(D, AL);
     break;
   case ParsedAttr::AT_SYCLExternal:
-    handleSimpleAttribute<SYCLExternalAttr>(S, D, AL);
+    S.SYCL().handleSYCLExternalAttr(D, AL);
     break;
   case ParsedAttr::AT_SYCLKernelEntryPoint:
     S.SYCL().handleKernelEntryPointAttr(D, AL);
@@ -10262,6 +10013,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
   case ParsedAttr::AT_HLSLVkExtBuiltinOutput:
     S.HLSL().handleVkExtBuiltinOutputAttr(D, AL);
     break;
+  case ParsedAttr::AT_HLSLVkBuiltIn:
+    S.HLSL().handleVkBuiltInAttr(D, AL);
+    break;
   case ParsedAttr::AT_HLSLVkPushConstant:
     S.HLSL().handleVkPushConstantAttr(D, AL);
     break;
@@ -10282,6 +10036,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_HLSLResourceBinding:
     S.HLSL().handleResourceBindingAttr(D, AL);
+    break;
+  case ParsedAttr::AT_HLSLInterpolationModifier:
+    S.HLSL().handleInterpolationModifierAttr(D, AL);
     break;
   case ParsedAttr::AT_HLSLParamModifier:
     S.HLSL().handleParamModifierAttr(D, AL);
@@ -10469,7 +10226,7 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
 
   case ParsedAttr::AT_UnsafeBufferUsage:
-    handleUnsafeBufferUsage<UnsafeBufferUsageAttr>(S, D, AL);
+    handleUnsafeBufferUsage(S, D, AL);
     break;
 
   case ParsedAttr::AT_UseHandle:
@@ -10485,7 +10242,7 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
 
   case ParsedAttr::AT_TypedMemory:
-    handleTypedMemory(S, D, AL);
+    S.handleTypedMemoryAttr(D, AL);
     break;
 
   case ParsedAttr::AT_BuiltinAlias:
@@ -10578,7 +10335,7 @@ void Sema::ProcessDeclAttributeList(
     return;
 
   for (const ParsedAttr &AL : AttrList)
-    ProcessDeclAttribute(*this, S, D, AL, Options);
+    ProcessDeclAttribute(*this, D, AL, Options);
 
   // FIXME: We should be able to handle these cases in TableGen.
   // GCC accepts
@@ -10699,8 +10456,7 @@ bool Sema::ProcessAccessDeclAttributeList(
     AccessSpecDecl *ASDecl, const ParsedAttributesView &AttrList) {
   for (const ParsedAttr &AL : AttrList) {
     if (AL.getKind() == ParsedAttr::AT_Annotate) {
-      ProcessDeclAttribute(*this, nullptr, ASDecl, AL,
-                           ProcessDeclAttributeOptions());
+      ProcessDeclAttribute(*this, ASDecl, AL, ProcessDeclAttributeOptions());
     } else {
       Diag(AL.getLoc(), diag::err_only_annotate_after_access_spec);
       return true;
@@ -10738,6 +10494,12 @@ void Sema::checkUnusedDeclAttributes(Declarator &D) {
 
 void Sema::DiagnoseUnknownAttribute(const ParsedAttr &AL) {
   SourceRange NR = AL.getNormalizedRange();
+  // Skip the expensive spelling-list typo-correction scan when the
+  // diagnostics it feeds are disabled at this location.
+  if (Diags.isIgnored(diag::warn_unknown_attribute_ignored, NR.getBegin()) &&
+      Diags.isIgnored(diag::warn_unknown_attribute_ignored_suggestion,
+                      NR.getBegin()))
+    return;
   StringRef ScopeName = AL.getNormalizedScopeName();
   std::optional<StringRef> CorrectedScopeName =
       AL.tryGetCorrectedScopeName(ScopeName);
@@ -10828,7 +10590,7 @@ void Sema::DeclApplyPragmaWeak(Scope *S, NamedDecl *ND, const WeakInfo &W) {
     NewD->addAttr(
         AliasAttr::CreateImplicit(Context, NDId->getName(), W.getLocation()));
     NewD->addAttr(WeakAttr::CreateImplicit(Context, W.getLocation()));
-    WeakTopLevelDecl.push_back(NewD);
+    addSynthesizedTopLevelDecl(NewD);
     // FIXME: "hideous" code from Sema::LazilyCreateBuiltin
     // to insert Decl at TU scope, sorry.
     DeclContext *SavedContext = CurContext;

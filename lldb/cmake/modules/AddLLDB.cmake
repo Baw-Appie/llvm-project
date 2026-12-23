@@ -25,7 +25,12 @@ function(lldb_tablegen)
     list(APPEND LTG_UNPARSED_ARGUMENTS -DLLDB_SANITIZED)
   endif()
 
-  tablegen(LLDB ${LTG_UNPARSED_ARGUMENTS})
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" LTG_BUILD_TYPE)
+  if (NOT LLVM_ENABLE_ASSERTIONS AND NOT LTG_BUILD_TYPE STREQUAL "DEBUG")
+    list(APPEND LTG_UNPARSED_ARGUMENTS -DNDEBUG)
+  endif()
+
+  tablegen_internal(LLDB ${LTG_UNPARSED_ARGUMENTS})
 
   if(LTG_TARGET)
     add_public_tablegen_target(${LTG_TARGET})
@@ -55,6 +60,18 @@ function(_lldb_links_liblldb_check out_var libs)
   endforeach()
 endfunction()
 
+# The static linker binds each undefined symbol to the first library on the
+# command line that defines it. Listing liblldb last keeps symbols liblldb
+# re-exports bound to the static libraries.
+function(lldb_check_liblldb_last name libs)
+  list(FIND libs liblldb index)
+  list(LENGTH libs length)
+  math(EXPR last "${length} - 1")
+  if(NOT index EQUAL -1 AND NOT index EQUAL last)
+    message(FATAL_ERROR "Target ${name} must list liblldb last in LINK_LIBS.")
+  endif()
+endfunction()
+
 function(_lldb_propagate_links_liblldb name libs)
   _lldb_links_liblldb_check(_links_liblldb "${libs}")
   set_target_properties(${name} PROPERTIES LLDB_LINKS_LIBLLDB ${_links_liblldb})
@@ -81,6 +98,9 @@ function(lldb_record_dynamic_script_interpreter_exports target)
   set(extra_args)
   if(APPLE)
     list(APPEND extra_args --mach-o)
+    foreach(arch ${CMAKE_OSX_ARCHITECTURES})
+      list(APPEND extra_args --arch ${arch})
+    endforeach()
   endif()
 
   add_custom_command(
@@ -185,8 +205,10 @@ function(add_lldb_library name)
   cmake_parse_arguments(PARAM
     "MODULE;SHARED;STATIC;OBJECT;PLUGIN;FRAMEWORK;NO_INTERNAL_DEPENDENCIES;NO_PLUGIN_DEPENDENCIES"
     "INSTALL_PREFIX"
-    "LINK_LIBS;CLANG_LIBS;ALLOWED_INTERNAL_DEPENDENCIES"
+    "LINK_LIBS;CLANG_LIBS;LINK_COMPONENTS;SWIFT_LIBS;ALLOWED_INTERNAL_DEPENDENCIES"
     ${ARGN})
+
+  lldb_check_liblldb_last(${name} "${PARAM_LINK_LIBS}")
 
   foreach(link_lib ${PARAM_LINK_LIBS})
     # May not be a target yet.
@@ -196,6 +218,10 @@ function(add_lldb_library name)
 
     if (link_lib MATCHES "^clang")
       message(FATAL_ERROR "Library ${name} links against clang library ${link_lib} via LINK_LIBS but must be added via CLANG_LIBS")
+    endif()
+
+    if (link_lib MATCHES "^swift" OR link_lib MATCHES "^Swift")
+      message(FATAL_ERROR "Library ${name} links against swift library ${link_lib} via LINK_LIBS but must be added via SWIFT_LIBS")
     endif()
 
     get_target_property(_is_llvm_component ${link_lib} LLVM_COMPONENT)
@@ -306,19 +332,45 @@ function(add_lldb_library name)
     set(pass_NO_INSTALL_RPATH NO_INSTALL_RPATH)
   endif()
 
+  # The component libraries are in the SwiftCompilerDylib, do not embed if
+  # linking against it.
+  set(_link_components_param LINK_COMPONENTS ${PARAM_LINK_COMPONENTS})
+  if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    set(_link_components_param)
+  endif()
+
+  # LLVMDebuginfod and LLVMHTTP are not component libraries but are also in the
+  # SwiftCompilerDylib.
+  set(_link_libs ${PARAM_LINK_LIBS})
+  if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    list(FILTER _link_libs EXCLUDE REGEX "^(LLVMDebuginfod|LLVMHTTP)$")
+  endif()
+  set(_link_libs_param LINK_LIBS ${_link_libs})
+
   llvm_add_library(${name} ${libkind}
     ${PARAM_UNPARSED_ARGUMENTS}
-    LINK_LIBS ${PARAM_LINK_LIBS}
+    ${_link_libs_param}
+    ${_link_components_param}
     ${pass_NO_INSTALL_RPATH}
   )
 
   # Mark whether this library transitively pulls in liblldb.
   _lldb_propagate_links_liblldb(${name} "${PARAM_LINK_LIBS}")
 
-  if(CLANG_LINK_CLANG_DYLIB)
+  if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    set(_should_link_compiler_dylib FALSE)
+    if (PARAM_LINK_COMPONENTS OR PARAM_CLANG_LIBS OR PARAM_SWIFT_LIBS)
+      set(_should_link_compiler_dylib TRUE)
+    endif()
+    if (_should_link_compiler_dylib)
+      target_link_libraries(${name} PRIVATE ${LLDB_SWIFT_COMPILER_DYLIB_TARGET})
+    endif()
+  elseif(CLANG_LINK_CLANG_DYLIB)
     target_link_libraries(${name} PRIVATE clang-cpp)
+    target_link_libraries(${name} PRIVATE ${PARAM_SWIFT_LIBS})
   else()
     target_link_libraries(${name} PRIVATE ${PARAM_CLANG_LIBS})
+    target_link_libraries(${name} PRIVATE ${PARAM_SWIFT_LIBS})
   endif()
 
   # A target cannot be changed to a FRAMEWORK after calling install() because
@@ -328,7 +380,8 @@ function(add_lldb_library name)
     set_target_properties(${name} PROPERTIES FRAMEWORK ON)
   endif()
 
-  if(PARAM_SHARED)
+  if(PARAM_SHARED OR
+     (LLDB_BUILD_STATIC_LIBLLDB AND libkind STREQUAL "STATIC"))
     set(install_dest lib${LLVM_LIBDIR_SUFFIX})
     if(PARAM_INSTALL_PREFIX)
       set(install_dest ${PARAM_INSTALL_PREFIX})
@@ -458,21 +511,31 @@ function(add_lldb_executable name)
   cmake_parse_arguments(ARG
     "GENERATE_INSTALL"
     "INSTALL_PREFIX"
-    "LINK_LIBS;CLANG_LIBS;LINK_COMPONENTS;BUILD_RPATH;INSTALL_RPATH"
+    "LINK_LIBS;CLANG_LIBS;SWIFT_LIBS;LINK_COMPONENTS;BUILD_RPATH;INSTALL_RPATH"
     ${ARGN}
     )
+
+  lldb_check_liblldb_last(${name} "${ARG_LINK_LIBS}")
 
   if(LLDB_NO_INSTALL_DEFAULT_RPATH)
     set(pass_NO_INSTALL_RPATH NO_INSTALL_RPATH)
   endif()
 
-  list(APPEND LLVM_LINK_COMPONENTS ${ARG_LINK_COMPONENTS})
+  if (NOT LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    list(APPEND LLVM_LINK_COMPONENTS ${ARG_LINK_COMPONENTS})
+  endif()
+
   add_llvm_executable(${name}
     ${pass_NO_INSTALL_RPATH}
     ${ARG_UNPARSED_ARGUMENTS}
   )
 
-  target_link_libraries(${name} PRIVATE ${ARG_LINK_LIBS})
+  set(_link_libs ${ARG_LINK_LIBS})
+  if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    list(FILTER _link_libs EXCLUDE REGEX "LLVMDebuginfod|LLVMHTTP")
+  endif()
+  target_link_libraries(${name} PRIVATE ${_link_libs})
+
   if(WIN32)
     list(FIND ARG_LINK_LIBS liblldb LIBLLDB_INDEX)
     if(NOT LIBLLDB_INDEX EQUAL -1)
@@ -493,10 +556,21 @@ function(add_lldb_executable name)
       endif()
     endif()
   endif()
-  if(CLANG_LINK_CLANG_DYLIB)
+
+  if (LLDB_LINK_SWIFT_COMPILER_DYLIB)
+    set(_should_link_compiler_dylib FALSE)
+    if (ARG_LINK_COMPONENTS OR ARG_CLANG_LIBS OR ARG_SWIFT_LIBS)
+      set(_should_link_compiler_dylib TRUE)
+    endif()
+    if (_should_link_compiler_dylib)
+      target_link_libraries(${name} PRIVATE ${LLDB_SWIFT_COMPILER_DYLIB_TARGET})
+    endif()
+  elseif(CLANG_LINK_CLANG_DYLIB)
     target_link_libraries(${name} PRIVATE clang-cpp)
+    target_link_libraries(${name} PRIVATE ${ARG_SWIFT_LIBS})
   else()
     target_link_libraries(${name} PRIVATE ${ARG_CLANG_LIBS})
+    target_link_libraries(${name} PRIVATE ${ARG_SWIFT_LIBS})
   endif()
 
   if (ARG_BUILD_RPATH)
@@ -607,6 +681,8 @@ function(lldb_add_to_buildtree_lldb_framework name subdir)
   add_custom_target(${name}-cleanup
     COMMAND ${CMAKE_COMMAND} -E remove ${copy_dest}
     COMMENT "Removing ${name} from LLDB.framework")
+  # Order the cleanup after the copy it removes.
+  add_dependencies(${name}-cleanup ${name})
   add_dependencies(lldb-framework-cleanup
     ${name}-cleanup)
 endfunction()
@@ -616,7 +692,7 @@ endfunction()
 # sits beside it. A framework build moves liblldb into the bundle, so the plugin
 # must move with it and carry an rpath that reaches liblldb from its new
 # location.
-function(lldb_add_scriptinterpreter_plugin_to_framework name)
+function(lldb_add_scriptinterpreter_plugin_to_buildtree_framework name)
   if(NOT LLDB_BUILD_FRAMEWORK)
     return()
   endif()
@@ -628,8 +704,6 @@ function(lldb_add_scriptinterpreter_plugin_to_framework name)
     )
   endif()
 
-  set_property(TARGET ${name} APPEND PROPERTY
-    INSTALL_RPATH "@loader_path/../../..")
   # Copy under the unversioned name: PluginManager derives a plugin's
   # initializer symbol from it. A versioned copy would load but never
   # initialize.
@@ -641,8 +715,41 @@ function(lldb_add_scriptinterpreter_plugin_to_framework name)
   add_custom_target(${name}-framework-cleanup
     COMMAND ${CMAKE_COMMAND} -E remove "${plugin_in_framework}"
     COMMENT "Removing ${name} from LLDB.framework")
+  # Order the cleanup after the copy it removes.
+  add_dependencies(${name}-framework-cleanup ${name})
   add_dependencies(lldb-framework-cleanup ${name}-framework-cleanup)
 endfunction()
+
+function(lldb_add_scriptinterpreter_dynamic_library name)
+  if (LLDB_BUILD_FRAMEWORK)
+    set(framework_install_prefix "${LLDB_FRAMEWORK_INSTALL_DIR}/LLDB.framework/Versions/${LLDB_FRAMEWORK_VERSION}/")
+    set(framework_arg INSTALL_PREFIX "${framework_install_prefix}")
+  endif()
+
+
+  # ScriptInterpreter shared libraries are loaded at runtime by PluginManager.
+  # Private lldb symbols are resolved via liblldb's re-exports, so we
+  # explicitly cannot link against any lldb_private libraries.
+  # FIXME: Add a mechanism to enforce this. We already have
+  # `ALLOWED_INTERNAL_DEPENDENCIES`, but it is not fine-grained enough to
+  # distinguish between link dependencies and header dependencies.
+  add_lldb_library(${name} SHARED
+    ${framework_arg}
+    ${ARGN}
+  )
+
+  if (LLDB_BUILD_FRAMEWORK)
+    lldb_add_post_install_steps_darwin(${name} ${framework_install_prefix})
+  endif()
+
+  if (NOT CMAKE_SYSTEM_NAME MATCHES "Windows")
+    lldb_record_dynamic_script_interpreter_exports(${name})
+  endif()
+
+  set_property(TARGET ${name} APPEND PROPERTY
+    INSTALL_RPATH "@loader_path/../../..")
+  lldb_add_scriptinterpreter_plugin_to_buildtree_framework(${name})
+endfunction(lldb_add_scriptinterpreter_dynamic_library)
 
 # Add extra install steps for dSYM creation and stripping for the given target.
 function(lldb_add_post_install_steps_darwin name install_prefix)
@@ -704,15 +811,16 @@ function(lldb_add_post_install_steps_darwin name install_prefix)
   endif()
 endfunction()
 
-# CMake's set_target_properties() doesn't allow to pass lists for RPATH
-# properties directly (error: "called with incorrect number of arguments").
-# Instead of defining two list variables each time, use this helper function.
-function(lldb_setup_rpaths name)
+function(lldb_add_rpaths name)
   cmake_parse_arguments(LIST "" "" "BUILD_RPATH;INSTALL_RPATH" ${ARGN})
-  set_target_properties(${name} PROPERTIES
+  set_property(TARGET ${name} PROPERTY
     BUILD_WITH_INSTALL_RPATH OFF
-    BUILD_RPATH "${LIST_BUILD_RPATH}"
-    INSTALL_RPATH "${LIST_INSTALL_RPATH}"
+  )
+  set_property(TARGET ${name} APPEND PROPERTY
+    BUILD_RPATH ${LIST_BUILD_RPATH}
+  )
+  set_property(TARGET ${name} APPEND PROPERTY
+    INSTALL_RPATH ${LIST_INSTALL_RPATH}
   )
 endfunction()
 

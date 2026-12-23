@@ -29,8 +29,6 @@
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/LangOptions.h"
-#include "clang/Basic/SourceLocation.h"
-#include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Specifiers.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
@@ -258,6 +256,7 @@ bool TypePrinter::canPrefixQualifiers(const Type *T,
     case Type::Pipe:
     case Type::BitInt:
     case Type::DependentBitInt:
+    case Type::OverflowBehavior:
     case Type::BTFTagAttributed:
     case Type::HLSLAttributedResource:
     case Type::HLSLInlineSpirv:
@@ -295,6 +294,7 @@ bool TypePrinter::canPrefixQualifiers(const Type *T,
     case Type::Vector:
     case Type::ExtVector:
     case Type::ConstantMatrix:
+    case Type::CooperativeMatrix:
     case Type::DependentSizedMatrix:
     case Type::FunctionProto:
     case Type::FunctionNoProto:
@@ -302,7 +302,6 @@ bool TypePrinter::canPrefixQualifiers(const Type *T,
     case Type::PackExpansion:
     case Type::SubstTemplateTypeParm:
     case Type::MacroQualified:
-    case Type::OverflowBehavior:
     case Type::CountAttributed:
     /* TO_UPSTREAM(BoundsSafety) ON */
     case Type::DynamicRangePointer:
@@ -756,31 +755,21 @@ void TypePrinter::printVectorBefore(const VectorType *T, raw_ostream &OS) {
     OS << ") * 8))) ";
     printBefore(T->getElementType(), OS);
     break;
-  case VectorKind::RVVFixedLengthData:
-  case VectorKind::RVVFixedLengthMask:
-  case VectorKind::RVVFixedLengthMask_1:
-  case VectorKind::RVVFixedLengthMask_2:
-  case VectorKind::RVVFixedLengthMask_4:
+  default:
+    assert(isRVVFixedLengthVectorKind(T->getVectorKind()) &&
+           "unexpected vector kind");
     // FIXME: We prefer to print the size directly here, but have no way
     // to get the size of the type.
     OS << "__attribute__((__riscv_rvv_vector_bits__(";
-    switch (T->getVectorKind()) {
-    case VectorKind::RVVFixedLengthMask_1:
-      OS << '1';
-      break;
-    case VectorKind::RVVFixedLengthMask_2:
-      OS << '2';
-      break;
-    case VectorKind::RVVFixedLengthMask_4:
-      OS << '4';
-      break;
-    default:
+    if (isRVVFixedLengthMaskVectorKind(T->getVectorKind()) &&
+        getRVVFixedLengthMaskSubByteLanes(T->getVectorKind())) {
+      OS << getRVVFixedLengthMaskSubByteLanes(T->getVectorKind());
+    } else {
       OS << T->getNumElements();
       OS << " * sizeof(";
       print(T->getElementType(), OS, StringRef());
       // Multiply by 8 for the number of bits.
       OS << ") * 8";
-      break;
     }
     OS << "))) ";
     printBefore(T->getElementType(), OS);
@@ -851,33 +840,18 @@ void TypePrinter::printDependentVectorBefore(
     OS << "))) ";
     printBefore(T->getElementType(), OS);
     break;
-  case VectorKind::RVVFixedLengthData:
-  case VectorKind::RVVFixedLengthMask:
-  case VectorKind::RVVFixedLengthMask_1:
-  case VectorKind::RVVFixedLengthMask_2:
-  case VectorKind::RVVFixedLengthMask_4:
+  default:
+    assert(isRVVFixedLengthVectorKind(T->getVectorKind()) &&
+           "unexpected vector kind");
     // FIXME: We prefer to print the size directly here, but have no way
     // to get the size of the type.
     OS << "__attribute__((__riscv_rvv_vector_bits__(";
-    switch (T->getVectorKind()) {
-    case VectorKind::RVVFixedLengthMask_1:
-      OS << '1';
-      break;
-    case VectorKind::RVVFixedLengthMask_2:
-      OS << '2';
-      break;
-    case VectorKind::RVVFixedLengthMask_4:
-      OS << '4';
-      break;
-    default:
-      if (T->getSizeExpr()) {
-        T->getSizeExpr()->printPretty(OS, nullptr, Policy);
-        OS << " * sizeof(";
-        print(T->getElementType(), OS, StringRef());
-        // Multiply by 8 for the number of bits.
-        OS << ") * 8";
-      }
-      break;
+    if (T->getSizeExpr()) {
+      T->getSizeExpr()->printPretty(OS, nullptr, Policy);
+      OS << " * sizeof(";
+      print(T->getElementType(), OS, StringRef());
+      // Multiply by 8 for the number of bits.
+      OS << ") * 8";
     }
     OS << "))) ";
     printBefore(T->getElementType(), OS);
@@ -952,6 +926,20 @@ void TypePrinter::printConstantMatrixAfter(const ConstantMatrixType *T,
     printHLSLMatrixAfter(T, OS);
     return;
   }
+  printAfter(T->getElementType(), OS);
+}
+
+void TypePrinter::printCooperativeMatrixBefore(const CooperativeMatrixType *T,
+                                               raw_ostream &OS) {
+  printBefore(T->getElementType(), OS);
+  OS << " __attribute__((coop_mat(";
+  OS << T->getScope() << ", " << T->getNumRows() << ", ";
+  OS << T->getNumColumns() << ", " << T->getUse();
+  OS << ")))";
+}
+
+void TypePrinter::printCooperativeMatrixAfter(const CooperativeMatrixType *T,
+                                              raw_ostream &OS) {
   printAfter(T->getElementType(), OS);
 }
 
@@ -1408,6 +1396,10 @@ void TypePrinter::printTypeOfBefore(const TypeOfType *T, raw_ostream &OS) {
 void TypePrinter::printTypeOfAfter(const TypeOfType *T, raw_ostream &OS) {}
 
 void TypePrinter::printDecltypeBefore(const DecltypeType *T, raw_ostream &OS) {
+  if (Policy.ResolveDecltype && T->isSugared()) {
+    printBefore(T->desugar(), OS);
+    return;
+  }
   OS << "decltype(";
   if (const Expr *E = T->getUnderlyingExpr()) {
     PrintingPolicy ExprPolicy = Policy;
@@ -1433,7 +1425,10 @@ void TypePrinter::printPackIndexingBefore(const PackIndexingType *T,
 void TypePrinter::printPackIndexingAfter(const PackIndexingType *T,
                                          raw_ostream &OS) {}
 
-void TypePrinter::printDecltypeAfter(const DecltypeType *T, raw_ostream &OS) {}
+void TypePrinter::printDecltypeAfter(const DecltypeType *T, raw_ostream &OS) {
+  if (Policy.ResolveDecltype && T->isSugared())
+    printAfter(T->desugar(), OS);
+}
 
 void TypePrinter::printUnaryTransformBefore(const UnaryTransformType *T,
                                             raw_ostream &OS) {
@@ -1461,12 +1456,16 @@ void TypePrinter::printAutoBefore(const AutoType *T, raw_ostream &OS) {
     if (T->isConstrained()) {
       // FIXME: Track a TypeConstraint as type sugar, so that we can print the
       // type as it was written.
-      T->getTypeConstraintConcept()->getDeclName().print(OS, Policy);
+      TemplateName Concept = T->getTypeConstraintConcept();
+      Concept.print(OS, Policy, TemplateName::Qualified::None);
       auto Args = T->getTypeConstraintArguments();
-      if (!Args.empty())
-        printTemplateArgumentList(
-            OS, Args, Policy,
-            T->getTypeConstraintConcept()->getTemplateParameters());
+      if (!Args.empty()) {
+        const TemplateDecl *TD = Concept.getAsTemplateDecl();
+        if (!TD)
+          TD = Concept.getAsTemplateTemplateParmDecl();
+        printTemplateArgumentList(OS, Args, Policy,
+                                  TD->getTemplateParameters());
+      }
       OS << ' ';
     }
     switch (T->getKeyword()) {
@@ -2192,9 +2191,14 @@ void TypePrinter::printAttributedAfter(const AttributedType *T,
   case attr::OpenCLConstantAddressSpace:
   case attr::OpenCLGenericAddressSpace:
   case attr::HLSLGroupSharedAddressSpace:
+  case attr::SYCLPrivateAddressSpace:
+  case attr::SYCLGlobalAddressSpace:
+  case attr::SYCLLocalAddressSpace:
+  case attr::SYCLConstantAddressSpace:
+  case attr::SYCLGenericAddressSpace:
     // FIXME: Update printAttributedBefore to print these once we generate
     // AttributedType nodes for them.
-    break;
+    llvm_unreachable("Address space attributes handled separately");
 
   /* TO_UPSTREAM(BoundsSafety) ON */
   case attr::ArrayDecayDiscardsCountInParameters:
@@ -2241,6 +2245,11 @@ void TypePrinter::printAttributedAfter(const AttributedType *T,
   case attr::ArmOut:
   case attr::ArmInOut:
   case attr::ArmPreserves:
+  case attr::RISCVIn:
+  case attr::RISCVOut:
+  case attr::RISCVInOut:
+  case attr::RISCVPreserves:
+  case attr::RISCVNew:
   case attr::NonBlocking:
   case attr::NonAllocating:
   case attr::Blocking:
@@ -2316,6 +2325,9 @@ void TypePrinter::printAttributedAfter(const AttributedType *T,
   case attr::ExtVectorType:
     OS << "ext_vector_type";
     break;
+  case attr::CoopMatrixType:
+    OS << "coop_mat";
+    break;
   case attr::CFISalt:
     OS << "cfi_salt(\"" << cast<CFISaltAttr>(T->getAttr())->getSalt() << "\")";
     break;
@@ -2378,7 +2390,7 @@ void TypePrinter::printHLSLAttributedResourceAfter(
     OS << " [[hlsl::is_counter]]";
   if (Attrs.IsArray)
     OS << " [[hlsl::is_array]]";
-  if (Attrs.IsMultiSampled)
+  if (Attrs.isMultiSampled())
     OS << " [[hlsl::is_ms]]";
 
   QualType ContainedTy = T->getContainedType();
@@ -2885,24 +2897,33 @@ std::string Qualifiers::getAddrSpaceAsString(LangAS AS) {
   case LangAS::Default:
     return "";
   case LangAS::opencl_global:
-  case LangAS::sycl_global:
     return "__global";
   case LangAS::opencl_local:
-  case LangAS::sycl_local:
     return "__local";
   case LangAS::opencl_private:
-  case LangAS::sycl_private:
     return "__private";
   case LangAS::opencl_constant:
     return "__constant";
   case LangAS::opencl_generic:
     return "__generic";
+  // TODO: Remove *_global_device and *_global_host after corresponding
+  // attributes are deprecated for the required time.
   case LangAS::opencl_global_device:
   case LangAS::sycl_global_device:
     return "__global_device";
   case LangAS::opencl_global_host:
   case LangAS::sycl_global_host:
     return "__global_host";
+  case LangAS::sycl_global:
+    return "[[clang::sycl_global]]";
+  case LangAS::sycl_local:
+    return "[[clang::sycl_local]]";
+  case LangAS::sycl_private:
+    return "[[clang::sycl_private]]";
+  case LangAS::sycl_generic:
+    return "[[clang::sycl_generic]]";
+  case LangAS::sycl_constant:
+    return "[[clang::sycl_constant]]";
   case LangAS::cuda_device:
     return "__device__";
   case LangAS::cuda_constant:
